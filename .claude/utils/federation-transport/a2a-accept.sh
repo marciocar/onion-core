@@ -42,16 +42,28 @@
 # registro de confiança. Registro de outro receptor é RECUSADO; registro antigo, sem os dois campos, só é
 # aceito no core. No hub, que não tem o registro do core: --receiver <hub> e --trust-repo <clone do core>.
 #
+# LOG DE SOMBRA (PLAN-E §2 da curadoria, 2026-11-03): cada aceite NOVO grava uma linha `human_decision: accept`
+#   no log de sombra do aceite (a2a-metrics.py shadow-append), com os ids do CloudEvent lidos do corpo DEPOIS da
+#   reverificação (ce_source, ce_id, ce_time; o corpo nunca vai ao log), o jti assinado e o taskId. A regra v1 é a
+#   linha de base declarada (rule_id baseline-accept-all, que nunca liga a regra automática). O log mora fora de
+#   árvore git, 0600: --shadow-log <arq>, ou A2A_SHADOW_LOG, ou
+#   ~/.local/state/onion/a2a-metrics/accept-shadow.<receptor>.jsonl. Log que não aceita a linha NÃO barra o aceite
+#   (julgamento da curadoria, ponto f): a falha vai alto ao stderr e vira marcador em shadow-gap.log (A2A_SHADOW_GAP_LOG,
+#   ou o mesmo diretório padrão), e o shadow-stats sai rc 2 em toda janela com lacuna. O aceite NUNCA sai ≠ 0 por causa
+#   do log: nem o marcador gravado vai alto ao stderr, e o aceite segue. A linha é gravada no MODO VIGENTE
+#   (--mode current --producer): no auto, confirma ou reverte a linha da regra do evento, e sem ela vira lacuna
+#   rule_line_missing.
+#
 # Uso : a2a-accept.sh <pending-record.json> [--inbox <dir>] [--receiver <id>] [--trust-repo <path>]
-#                     [--invites <a2a-invites.json>]
+#                     [--invites <a2a-invites.json>] [--ledger <arquivo>] [--shadow-log <arquivo>]
 # Exit: 0 = aceito (ou já existia) · 1 = recusado (reverificação vetou/divergiu, malformado, revogado) ·
-#       2 = uso incorreto
+#       2 = uso incorreto. O log de sombra nunca muda o rc do aceite (falha de linha e de marcador vão alto ao stderr).
 # Exercitado por lint-selftest.sh (run_a2a_accept_selftests).
 # =============================================================================
 set -uo pipefail
 
-REC=""; INBOX=""; RECEIVER=""; TRUST_REPO=""; INVITES=""; LEDGER=""
-USAGE="uso: a2a-accept.sh <pending-record.json> [--inbox <dir>] [--receiver <id>] [--trust-repo <path>] [--invites <arquivo>] [--ledger <arquivo>]"
+REC=""; INBOX=""; RECEIVER=""; TRUST_REPO=""; INVITES=""; LEDGER=""; SHADOW_LOG="${A2A_SHADOW_LOG:-}"
+USAGE="uso: a2a-accept.sh <pending-record.json> [--inbox <dir>] [--receiver <id>] [--trust-repo <path>] [--invites <arquivo>] [--ledger <arquivo>] [--shadow-log <arquivo>]"
 # IDADE MÁXIMA do envelope no aceite (refutador do SAC-150): o receivedAt NÃO é assinado, e quem escreve na
 # fila pode reapresentar um envelope genuíno antigo com um receivedAt dentro da janela dele. Sem uma testemunha
 # do recebimento fora do UID do serviço (D_N2_SEPARAR_A_ESCRITA_DO_CHAT_DA_CONFIANCA_DO_A2A), o aceite limita
@@ -67,6 +79,7 @@ while [ "$#" -gt 0 ]; do case "$1" in
   --trust-repo) TRUST_REPO="${2:-}"; [ -n "${TRUST_REPO}" ] || { echo "uso: --trust-repo exige valor" >&2; exit 2; }; shift 2 ;;
   --invites) INVITES="${2:-}"; [ -n "${INVITES}" ] || { echo "uso: --invites exige valor" >&2; exit 2; }; shift 2 ;;
   --ledger) LEDGER="${2:-}"; [ -n "${LEDGER}" ] || { echo "uso: --ledger exige valor" >&2; exit 2; }; shift 2 ;;
+  --shadow-log) SHADOW_LOG="${2:-}"; [ -n "${SHADOW_LOG}" ] || { echo "uso: --shadow-log exige valor" >&2; exit 2; }; shift 2 ;;
   -*) echo "${USAGE}" >&2; exit 2 ;;
   *) [ -z "${REC}" ] && REC="$1"; shift ;;
 esac; done
@@ -106,6 +119,9 @@ GATE="${HERE}/a2a-verify.sh"
 WRAP="${ROOT}/.claude/utils/guardrails/onion-untrusted-wrap.sh"
 [ -f "${GATE}" ] || { echo "ERRO: gate ausente (${GATE}) — sem reverificar, nada é aceito." >&2; exit 1; }
 [ -f "${WRAP}" ] || { echo "ERRO: moldura R15.2 ausente (${WRAP}) — o corpo não entra no inbox sem ela." >&2; exit 1; }
+METRICS="${HERE}/a2a-metrics.py"
+[ -f "${METRICS}" ] || { echo "ERRO: a2a-metrics.py ausente (${METRICS}) — sem o log de sombra o aceite não é medido; nada aceito." >&2; exit 1; }
+SHADOW_ARGS=(--receiver "${RECEIVER}"); [ -z "${SHADOW_LOG}" ] || SHADOW_ARGS+=(--log "${SHADOW_LOG}")   # a lacuna grava o receptor
 
 # --- forma do registro (um documento JSON, objeto) ------------------------------------------------------
 jq -es 'length==1 and (.[0]|type=="object")' "${REC}" >/dev/null 2>&1 || refuse "registro não é UM objeto JSON válido."
@@ -252,6 +268,28 @@ print(n)
 PY
 )" || refuse "falha ao sanear o corpo."
 case "${CTRL_N}" in ''|*[!0-9]*) refuse "falha ao sanear o corpo." ;; esac
+# os ids do CloudEvent, do corpo JÁ reverificado (amarrado pelo body_sha256 assinado): peça nova do PLAN-E §0.
+# Corpo sem CloudEvent dá os quatro null, e o evento passa a ser identificado pelo jti
+CE_JSON="$(python3 -I "${METRICS}" ce --body-file "${TMP}/body.raw")" || refuse "falha ao ler o CloudEvent do corpo."
+ce_get() { printf '%s' "${CE_JSON}" | jq -r --arg k "$1" '.[$k] // ""'; }
+CE_SOURCE="$(ce_get ce_source)"; CE_ID="$(ce_get ce_id)"; CE_TIME="$(ce_get ce_time)"
+# shadow_record [--if-absent]: a linha de sombra deste aceite (decisão humana accept; a regra v1, linha de base, aceita
+# todo registro reverificado). Falha da linha NÃO desfaz o aceite: o a2a-metrics registra a LACUNA (rc 4). Sem nem a
+# lacuna, devolve 1. O log só não pode morar dentro do repo em uso (A2A_METRICS_REPO_ROOT = a raiz deste checkout)
+shadow_record() {
+  local SH_RC=0 SH_OUT
+  SH_OUT="$(A2A_METRICS_REPO_ROOT="${ROOT}" python3 -I "${METRICS}" shadow-append "${SHADOW_ARGS[@]}" "$@" --point accept \
+        --mode current --producer --rule-decision accept --human-decision accept --jti "${JTI}" --task-id "${TASKID}" --from "${FROM}" \
+        --ce-source "${CE_SOURCE}" --ce-id "${CE_ID}" --ce-time "${CE_TIME}" 2>&1)" || SH_RC=$?
+  case "${SH_RC}" in
+  0) ;;
+  4) printf '%s\n' "${SH_OUT}" >&2
+     echo "AVISO ALTO: o aceite valeu, mas a linha de sombra NÃO foi gravada — LACUNA registrada; o shadow-stats não mede esta janela até o log ser corrigido." >&2 ;;
+  *) printf '%s\n' "${SH_OUT}" >&2
+     # o aceite NUNCA sai ≠ 0 por causa do log (julgamento da curadoria): o buraco vai alto, e o aceite segue
+     echo "ERRO ALTO: o aceite valeu, mas nem a linha de sombra nem o marcador de lacuna foram gravados — buraco NÃO registrado na medida; corrija o log." >&2 ;;
+  esac
+}
 # cerca de código maior que a maior sequência de crases do corpo (mínimo 3)
 TICKS="$(python3 -I -c 'import re,sys; s=open(sys.argv[1],encoding="utf-8").read(); m=max([len(x) for x in re.findall(r"`+", s)] or [0]); print("`"*max(3, m+1))' "${TMP}/body.txt")"
 
@@ -275,6 +313,9 @@ EXIST="$(find "${INBOX}" -maxdepth 2 -type f -name "*-a2a-*-${JTI_SHA:0:16}.md" 
 LEDGER_TASK="$(awk -v j="${JTI_SHA}" '$1 == j { print $2; exit }' "${LEDGER}" 2>/dev/null || true)"
 if [ -n "${EXIST}" ] || [ -n "${LEDGER_TASK}" ]; then
   if { [ -z "${EXIST}" ] || [ "$(fm_taskid "${EXIST}")" = "${TASKID}" ]; } && { [ -z "${LEDGER_TASK}" ] || [ "${LEDGER_TASK}" = "${TASKID}" ]; }; then
+    # cura B1: o aceite anterior pode ter nascido sem a linha de sombra (antes do log existir, ou com lacuna): ela
+    # é gravada agora, se faltar; a que já existe não se repete
+    shadow_record --if-absent
     echo "já aceito (não sobrescreve): ${EXIST:-razão ${LEDGER}}" >&2; exit 0
   fi
   refuse "o jti deste envelope já foi aceito por OUTRO registro (${EXIST:-razão de aceites}) — replay ou registro forjado reaproveitando o jti; nada sobrescrito."
@@ -341,8 +382,13 @@ PY
 # nome previsível não é seguido
 ( set -C; cat "${TMP}/doc.md" > "${OUT}" ) 2>/dev/null || refuse "não consegui criar ${OUT} (já existe, ou o diretório recusa) — nada sobrescrito."
 mkdir -p "$(dirname "${LEDGER}")" 2>/dev/null
-printf '%s %s %s\n' "${JTI_SHA}" "${TASKID}" "$(basename "${OUT}")" >> "${LEDGER}" 2>/dev/null \
+# 4ª coluna (ida e volta de 2026-10-28): o sha256 do doc COMO ESCRITO. Sem ela a linha liga o jti só ao NOME, e o
+# corpo do doc podia mudar depois do aceite sem ninguém ver; com ela, quem lê o inbox (a2a-rt-mcp.py) confere o
+# conteúdo antes de dizer que o envelope foi provado. O razão nasce 0600 (umask 077): ele é a prova do aceite.
+DOC_SHA="$(openssl dgst -sha256 < "${TMP}/doc.md" | awk '{print $NF}')"
+( umask 077; printf '%s %s %s %s\n' "${JTI_SHA}" "${TASKID}" "$(basename "${OUT}")" "${DOC_SHA}" >> "${LEDGER}" ) 2>/dev/null \
   || echo "AVISO: o doc foi criado, mas o razão de aceites (${LEDGER}) não foi gravado: o dedupe fica só pelo nome." >&2
 
+shadow_record
 echo "aceito → ${OUT}"
 echo "  (próximo: /meta:co-evolve p/ triar, lendo o DOC — nunca o JSON da fila; e limpar o registro da fila do bridge — ato humano)" >&2

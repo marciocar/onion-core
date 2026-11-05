@@ -117,7 +117,7 @@ bash "$SOURCE_ROOT/.claude/utils/adopt/vendor-manifest.sh" --check-bundle "$TMP"
 diff -rq "$TMP" "$DEST" 2>/dev/null || true
 
 # (d) Após confirmação do maestro: aplicar (cp preserva o que NÃO está no manifesto).
-cp -R "$TMP"/. "$DEST"/ && rm -rf "$TMP"
+bash "$SOURCE_ROOT/.claude/utils/adopt/assert-dest.sh" "$DEST" || exit 1; cp -R "$TMP"/. "$DEST"/ && rm -rf "$TMP"   # DEST com placeholder: o cp criaria o diretório
 
 # (e) .env.example — NEVER-CLOBBER: existe no alvo e é dele. Quem já tem recebe `.env.example.onion`.
 if git -C "$SOURCE_ROOT" ls-tree HEAD -- .env.example | grep -q .; then
@@ -143,6 +143,7 @@ re-rodar não duplica. Snippet self-contained (shell novo a cada fase).
 ```bash
 SOURCE_ROOT="<checkout (Fase 3) | UPDATE_SOURCE_ROOT (--update: re-resolva com --source <pin> num shell novo)>"
 DEST="<INSTALL_DIR (Fase 3) | WORK (--update)>"
+bash "$SOURCE_ROOT/.claude/utils/adopt/assert-dest.sh" "$DEST" || exit 1   # (-1) ANTES DE TUDO: placeholder ou DEST fora da raiz de repo próprio PARA (2026-10-25: o config caiu no core; no helper)
 
 # (0) .gitignore — ESCOPA um ignore CEGO de .claude/ (never-clobber, idempotente). CRÍTICO e PRIMEIRO:
 #     um adotante que ignora `.claude/` INTEIRO (comum se já usava Cursor/Claude) faz o durable-commit
@@ -410,7 +411,7 @@ PREV="<pin anterior | vazio na 1ª adoção>"
 BR="<branch do commit: onion/adopt (adoção) | \$UPDATE_BR = chore/onion-update-<pin> (update — o merge de onion/vendor cai nela)>"
 
 INBOUND="$DEST/docs/evolution/inbound"
-mkdir -p "$INBOUND/_processed"
+bash "$SOURCE_ROOT/.claude/utils/adopt/assert-dest.sh" "$DEST" || exit 1; mkdir -p "$INBOUND/_processed"   # placeholder: o mkdir criaria o lixo
 REPORT="$INBOUND/$(date +%F)-${OP}-${PIN}.md"
 # O orquestrador PREENCHE os campos reais (arquivos aplicados pelo applied-delta.sh, novidades do CHANGELOG do core, etc.).
 cat > "$REPORT" <<EOF
@@ -431,7 +432,7 @@ flow: downstream (core→consumidor / distribuição)
 <colar a saída de bash "$SOURCE_ROOT/.claude/utils/adopt/applied-delta.sh" "$DEST" "$INTEGRATION_BRANCH" — medido NO ALVO; rc=3 = NÃO MEDIDO, nunca o delta da fonte>
 
 ## Contrato KG-SSOT do corpus
-<colar a saída de bash "$SOURCE_ROOT/.claude/utils/adopt/remeasure-contract.sh" "$DEST" 2>&1 — medido NO ALVO, com o vendor DELE; rc 1 = dívida MUST · rc 4 = não se aplica · rc 3 = NÃO MEDIDO; nunca "lint VERDE" no lugar disto. Logo abaixo, a migração PLANEJADA: a saída inteira de bash "$SOURCE_ROOT/.claude/utils/adopt/plan-contract-migration.sh" "$DEST" 2>&1 (rc 0 = o plano e a planilha · 2 = falta o perfil, a orientação · 3 = NÃO MEDIDO · 4 = não roda · 5 = o alvo mudou, PARE); o apply é do dono do corpus, nunca do update>
+<colar a saída de bash "$SOURCE_ROOT/.claude/utils/adopt/remeasure-contract.sh" "$DEST" 2>&1 — medido NO ALVO, com o vendor DELE; rc 1 = dívida MUST · rc 4 = não se aplica · rc 3 = NÃO MEDIDO; nunca "lint VERDE" no lugar disto. Uma linha `AVISO kg-index:` no topo diz que o vendor do alvo é anterior à kg-ssot 4.25.1 e o índice de leitura fica sem regerador: vai inteira, e a saída é adotar a kg-ssot junto. Logo abaixo, a migração PLANEJADA: a saída inteira de bash "$SOURCE_ROOT/.claude/utils/adopt/plan-contract-migration.sh" "$DEST" 2>&1 (rc 0 = o plano e a planilha · 2 = falta o perfil, a orientação · 3 = NÃO MEDIDO · 4 = não roda · 5 = o alvo mudou, PARE); o apply é do dono do corpus, nunca do update>
 
 ## Gate do alvo
 <no --update, a ÚLTIMA linha de bash "$SOURCE_ROOT/.claude/utils/adopt/prove-gate-blocks.sh" "$DEST": "bloqueio PROVADO (regra, rc)" ou "bloqueio NÃO PROVADO: <motivo>" — nunca omitida; na adoção, o veredito do verify-adopter-gate.sh do passo (6)>

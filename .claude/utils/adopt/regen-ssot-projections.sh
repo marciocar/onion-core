@@ -37,6 +37,8 @@ fi
 
 DEST="${1:?uso: regen-ssot-projections.sh <DEST> | --list-outputs}"
 [ -d "${DEST}" ] || { echo "ERRO: alvo inexistente: '${DEST}'" >&2; exit 2; }
+# DEST tem de ser a RAIZ de um repo próprio, senão as escritas abaixo caem no repo que o contém (incidente de 2026-10-25: no cabeçalho do assert-dest.sh).
+bash "$(dirname "${BASH_SOURCE[0]}")/assert-dest.sh" "${DEST}" || exit 2
 
 # ⚠️ FAIL-LOUD, e ele entrou porque a 1ª versão MENTIA VERDE — medido 2026-09-15 na passada
 # adversarial: com `docs/onion` existindo como ARQUIVO, ou com os dois geradores ausentes, o helper
@@ -49,11 +51,21 @@ mkdir -p "${DEST}/docs/onion" || { echo "ERRO: não consegui criar '${DEST}/docs
 
 # O índice de leitura do KG não usa `--markdown` (é TSV) nem vive sob o mesmo molde, então
 # sai do laço — mas pertence à mesma lista por natureza: projeção GERADA com catraca no lint.
-if [ -f "${DEST}/.claude/validation/kg-trace-resolve.sh" ]; then
-  _idx="$(bash "${DEST}/.claude/validation/kg-trace-resolve.sh" "${DEST}" --emit-index 2>/dev/null || true)"
+# O gerador é o do ALVO, e o alvo pode ser de antes de 2026-10-24 (a porta materializada de origin/main, o adotante
+# num pin velho), quando a porta única kg-trace.sh ainda não existia: cai no kg-trace-resolve.sh, que tem o mesmo
+# `--emit-index` (o arquivo do ALVO; no core ele foi removido em 2026-10-24). Medido: sem o fallback a porta standalone nascia SEM o índice e o materialize-door abortava.
+_kgi="${DEST}/.claude/validation/kg-trace.sh"
+[ -f "${_kgi}" ] || _kgi="${DEST}/.claude/validation/kg-trace-resolve.sh"
+if [ -f "${_kgi}" ]; then
+  _irc=0; _idx="$(bash "${_kgi}" "${DEST}" --emit-index 2>/dev/null)" || _irc=$?
   # Só escreve se veio conteúdo: índice vazio faria o hook da perna de leitura ficar calado
   # para o corpus inteiro, e calado é indistinguível de "não há grafo" (REGRA 84).
-  [ -n "${_idx}" ] && printf '%s\n' "${_idx}" > "${DEST}/docs/onion/kg-read-index.tsv"
+  # A EXCEÇÃO é o rc 3 (corpus sem nenhum trace de arquivo, o dia 1 do adotante): aí o índice certo É
+  # vazio, e ele é escrito vazio. Sem isso sobrevivia o índice de lixo que o resolvedor antigo gravava
+  # nesse estado (a frase "(nenhum .kg.yaml rastreado — nada a verificar)", que ele imprimia no stdout com
+  # rc 0), e a REGRA 84 o leria como índice com linhas, defasado (2026-10-24).
+  if [ "${_irc}" -eq 0 ] && [ -n "${_idx}" ]; then printf '%s\n' "${_idx}" > "${DEST}/docs/onion/kg-read-index.tsv"
+  elif [ "${_irc}" -eq 3 ]; then : > "${DEST}/docs/onion/kg-read-index.tsv"; fi
 fi
 
 _n=0 _vazias=""

@@ -16,7 +16,11 @@
 #   vendor-branch.sh update <TARGET> <SOURCE_ROOT> <PIN> <INTEGRATION_BRANCH>
 #       Aplica o framework NOVO do core no onion/vendor (worktree) + durable-commit, depois mergeia na
 #       integração. Bootstrapa o vendor se ausente (legado). Exit: 0 merge limpo (ou conflito SÓ em
-#       projeção gerada, resolvido por regeneração e declarado) · 10 CONFLITO (humano resolve) · 11 BASE CRUZADA · 12 arquivo do core não chegou à vendor (nada mergeado) · 2 precondição.
+#       projeção gerada, resolvido por regeneração e declarado) · 10 CONFLITO (humano resolve) · 11 BASE CRUZADA · 12 arquivo do core não chegou à vendor (nada mergeado) · 13 onion/vendor
+#       REMOTA não é ancestral da local, ou push recusado por não-ff (nada mergeado, nada forçado) · 14 remota
+#       ilegível, push que falha ou conferência por ls-remote que não bate (nada mergeado) · 2 precondição.
+#       A remota anda por fast-forward junto com a local SÓ com `vendor_push: true` no membro do registro do core
+#       (lido de origin/main do core, ONION_CORE_ROOT; sem ele nada é tocado, e é dito); ONION_VENDOR_PUSH=0 desliga, e é dito.
 #
 # Reusa: durable-commit.sh (commit no vendor) · o manifest L1+L2 (mesma superfície do adopt).
 # Determinístico, sem jq. Exercitado por lint-selftest.sh (run_vendor_branch_selftests).
@@ -219,6 +223,252 @@ _clean_baseline() {  # <SRC> <T> <PIN> <IB>
   return 0
 }
 
+# ── A ONION/VENDOR REMOTA ANDA JUNTO COM A LOCAL (2026-11-07) ──────────────────────────────────────
+# O merge sai da onion/vendor LOCAL, e nada a empurrava: medido no --update de um adotante, a remota
+# estava 4 versões atrás da local (4.40.2 contra 4.44.0). Clone novo, outra máquina ou outra sessão
+# ramificaria do que a remota diz, e a base do 3-way seria a errada. Daqui em diante:
+#   · ANTES de mexer na vendor, lê a remota (ls-remote). Local ausente e remota presente → a local nasce
+#     DELA (não de baseline nem do HEAD). Remota que não é ancestral da local → rc 13, nada tocado.
+#   · DEPOIS do commit da vendor (e da guarda de BASE CRUZADA), empurra por fast-forward, sem force, e
+#     confere no remoto: ls-remote tem de devolver o sha local. Push recusado por não-ff → rc 13; remoto
+#     ilegível, push que falha por outro motivo ou conferência que não bate → rc 14.
+#   · O que o update diz da remota é UMA linha, para o relatório downstream: de onde para onde ela foi.
+# Tudo isso SÓ com consentimento registrado no core (bloco CONSENTIMENTO abaixo); sem ele, nada é tocado.
+# Não cria a branch num remoto que não a tem (decisão do dono do repo: a linha diz o comando). Sem
+# remoto, nada a empurrar, e é dito. ONION_VENDOR_PUSH=0 desliga, e também é dito.
+_vendor_remote() {  # <TARGET> → nome do remoto da onion/vendor (upstream dela, senão origin), ou vazio
+  local r; r="$(git -C "$1" config --get "branch.${VENDOR}.remote" 2>/dev/null)"
+  [ -n "$r" ] || r=origin
+  git -C "$1" remote get-url "$r" >/dev/null 2>&1 && printf '%s\n' "$r"
+  return 0
+}
+# Lê pela URL de PUSH (`remote get-url --push`): é para lá que o push vai, e um `remote.<r>.pushurl` diferente
+# da url faria a leitura e a conferência olharem outro repo (passada adversarial do PR, 2026-11-07).
+_remote_vendor_sha() {  # <TARGET> <REMOTE> → sha da onion/vendor no remoto (vazio = ausente) · rc 1 = ilegível
+  local out url
+  url="$(git -C "$1" remote get-url --push "$2" 2>/dev/null)" || return 1
+  out="$(GIT_TERMINAL_PROMPT=0 git -C "$1" ls-remote --heads "${url}" "refs/heads/${VENDOR}" 2>/dev/null)" || return 1
+  awk '{print $1; exit}' <<< "${out}"
+}
+# CONSENTIMENTO REGISTRADO NO CORE, PRESO AO DESTINO (passadas adversariais do PR, 2026-11-07): empurrar
+# para o remoto de um adotante é ato no repo DELE. O push só sai se o membro do registro do core que tem
+# `vendor_push: true` for o DONO do destino real. Cinco portas, cada uma nascida de um ataque medido:
+#   · REGISTRO = o que já passou por PR e merge: `git show origin/main:docs/evolution/federation/members.yaml`
+#     do checkout do core (ONION_CORE_ROOT, senão a fonte), e só se esse checkout tem papel `source`
+#     (onion-version.sh). Arquivo solto, ou commitado só localmente, fabricava consentimento.
+#   · DESTINO = TODAS as URLs de push do remoto efetivo (`get-url --push --all` do mesmo `_vendor_remote` que o
+#     ls-remote e o push usam): o `git push` empurra para todas, e conferir só a 1ª deixava a 2ª passar.
+#   · URL ESTRITA: só https://, ssh:// e a forma scp `usuário@host:`; espaço ou tab, caminho local, file://,
+#     git:// e ext:: são recusados (um caminho relativo "github.com/dono/repo" se passava pelo curador).
+#   · MEMBRO: primeiro pelo `local_path` igual ao checkout principal do alvo, senão pelo `remote`. Em QUALQUER
+#     dos dois, se outro membro divide o mesmo remote e não consentiu → recusa.
+#   · ONION_MEMBER_ID só RESTRINGE: o membro achado acima tem de ser ele; nunca amplia.
+# Sem consentimento, nada é lido nem empurrado: o update segue como antes, e a linha diz por quê.
+# TETO declarado: quem controla o ambiente e o disco pode montar um checkout com `origin/main` próprio; o
+# registro protege contra engano e configuração alheia, não contra quem já roda o push com as próprias mãos.
+_norm_remote() {  # URL de git → host/dono/repo minúsculo (rc 0) · forma não aceita → vazio (rc 1)
+  local u="$1" host path LC_ALL=C   # C: [A-Za-z] nunca casa letra de outro alfabeto (homóglifo)
+  case "$u" in *[[:space:]]*) return 1 ;; esac
+  if [[ "$u" =~ ^https://([^/@]+@)?([A-Za-z0-9.-]+)(:[0-9]+)?/(.+)$ ]] \
+     || [[ "$u" =~ ^ssh://([^/@]+@)?([A-Za-z0-9.-]+)(:[0-9]+)?/(.+)$ ]]; then
+    host="${BASH_REMATCH[2]}"; path="${BASH_REMATCH[4]}"
+    # porta só a padrão do esquema: outra porta é OUTRO serviço, e normalizar as duas iguais as confundiria
+    case "${u%%://*}:${BASH_REMATCH[3]}" in https:|https::443|ssh:|ssh::22) ;; *) return 1 ;; esac
+  elif [[ "$u" =~ ^[A-Za-z0-9._-]+@([A-Za-z0-9.-]+):([^/].*)$ ]]; then
+    host="${BASH_REMATCH[1]}"; path="${BASH_REMATCH[2]}"
+  else return 1; fi
+  case "$path" in */.[gG][iI][tT]|*/.[gG][iI][tT]/) return 1 ;; esac   # "repo/.git" não é "repo"
+  path="${path%/}"; path="${path%.[gG][iI][tT]}"; path="${path%/}"
+  # dono/repo de verdade: segmentos limpos, sem `..`, sem `%`, sem `@` nem `:` escondidos
+  [[ "$path" =~ ^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)+$ ]] || return 1
+  case "/$path/" in */../*|*/./*) return 1 ;; esac
+  printf '%s/%s\n' "${host}" "${path}" | tr '[:upper:]' '[:lower:]'
+}
+# Do lado do REGISTRO também vale `host/dono/repo` SEM esquema: é a forma de 24 dos 31 membros, e
+# normalizá-la para vazio tirava o irmão da conta do remote dividido (4ª refutação, 2026-11-07). Os
+# segmentos seguem estritos. Do lado do ALVO (a URL de push) a forma sem esquema continua recusada:
+# lá ela é caminho local.
+_member_remote_norm() {  # `remote:` do registro → normalizado (a nota "(privado)" do registro sai antes)
+  local m="$1" LC_ALL=C; m="${m%%[[:space:]](*}"
+  _norm_remote "$m" && return 0
+  # >>> D_CURE-registry-schemeless (run_vendor_push_trailer_selftests remove ESTE bloco) >>>
+  case "$m" in *[[:space:]]*|*/.[gG][iI][tT]|*/.[gG][iI][tT]/) return 1 ;; esac
+  m="${m%/}"; m="${m%.[gG][iI][tT]}"; m="${m%/}"
+  [[ "$m" =~ ^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+(/[A-Za-z0-9._-]+){2,}$ ]] || return 1
+  case "/$m/" in */../*|*/./*) return 1 ;; esac
+  printf '%s\n' "$m" | tr '[:upper:]' '[:lower:]'
+  # <<< D_CURE-registry-schemeless <<<
+}
+_core_registry() {  # <CORE> → o members.yaml de origin/main no stdout · rc 1 com o motivo no stdout
+  local core="$1" role
+  [ -n "${core}" ] && [ -d "${core}" ] || { echo "checkout do core ausente (${core:-vazio})"; return 1; }
+  role="$(bash "${core}/.claude/validation/onion-version.sh" 2>/dev/null | awk '/^role:/{print $2; exit}')"
+  [ "${role}" = source ] || { echo "o checkout ${core} não tem papel source (role: ${role:-?})"; return 1; }
+  # o origin/main LOCAL envelhece: um consentimento RETIRADO no remoto só valeria depois de um fetch. O fetch
+  # é feito aqui, e falha fechada: sem conseguir atualizar, não há como saber se o consentimento segue de pé.
+  # O fetch tem PRAZO (ressalva da 5ª refutação, 2026-11-07): um ssh que dorme prendia o update inteiro. O
+  # `timeout -k` mata o grupo do git (e o ssh ou o upload-pack que ele chamou, inclusive um prompt de senha
+  # parado), e o http desiste se ficar lento. O ssh do usuário (GIT_SSH_COMMAND, core.sshCommand) NÃO é
+  # trocado: forçar BatchMode por cima dele sobrescreveria a chave que ele escolheu. Prazo vencido ou
+  # `timeout` ausente = falha fechada, como o fetch que falha.
+  # ONION_REGISTRY_FETCH_TIMEOUT (segundos, default 30) existe para a bancada encurtar o caso.
+  # >>> D_CURE-registry-fetch (run_vendor_push_trailer_selftests remove ESTE bloco) >>>
+  local _to="${ONION_REGISTRY_FETCH_TIMEOUT:-30}" _frc=0
+  [[ "${_to}" =~ ^[1-9][0-9]*$ ]] || _to=30
+  command -v timeout >/dev/null 2>&1 \
+    || { echo "sem o comando timeout para dar prazo ao fetch do registro em ${core} — recuso ler sem prazo"; return 1; }
+  GIT_TERMINAL_PROMPT=0 timeout -k 5 "${_to}" git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=15 -C "${core}" fetch -q origin main 2>/dev/null || _frc=$?
+  if [ "${_frc}" -eq 124 ] || [ "${_frc}" -eq 137 ]; then
+    echo "o fetch do registro em ${core} passou do prazo de ${_to}s — o consentimento pode ter sido retirado"; return 1
+  fi
+  [ "${_frc}" -eq 0 ] \
+    || { echo "não consegui atualizar origin/main em ${core} (fetch falhou) — o consentimento pode ter sido retirado"; return 1; }
+  # <<< D_CURE-registry-fetch <<<
+  git -C "${core}" show origin/main:docs/evolution/federation/members.yaml 2>/dev/null \
+    || { echo "sem docs/evolution/federation/members.yaml em origin/main de ${core}"; return 1; }
+}
+_vendor_push_consent() {  # <TARGET> <SOURCE_ROOT> <REMOTE> → rc 0 consentiu (ecoa o id) · 1 não (ecoa o motivo)
+  local T="$1" R="$3" reg main purl="" u n rows by pick nok
+  reg="$(_core_registry "${ONION_CORE_ROOT:-$2}")" || { echo "${reg}"; return 1; }
+  main="$(cd "$(git -C "$T" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)/.." 2>/dev/null && pwd -P)"
+  # >>> D_CURE-consent-all-pushurls (run_vendor_push_trailer_selftests remove ESTE bloco) >>>
+  local urls; urls="$(git -C "$T" remote get-url --push --all "$R" 2>/dev/null)"
+  [ -n "${urls}" ] || { echo "remoto '${R}' sem URL de push"; return 1; }
+  purl=""
+  while IFS= read -r u; do
+    [ -n "$u" ] || continue
+    n="$(_norm_remote "$u")" || { echo "URL de push fora das formas aceitas (https://, ssh://, usuário@host:): ${u}"; return 1; }
+    [ -z "${purl}" ] || [ "${n}" = "${purl}" ] || { echo "o remoto '${R}' empurra para destinos diferentes (${purl} e ${n})"; return 1; }
+    purl="${n}"
+  done <<< "${urls}"
+  # <<< D_CURE-consent-all-pushurls <<<
+  [ -n "${purl}" ] || purl="$(_norm_remote "$(git -C "$T" remote get-url --push "$R" 2>/dev/null)")" \
+    || { echo "URL de push fora das formas aceitas"; return 1; }
+  # id␟local_path␟remote␟vendor_push (separador \037, NÃO tab: o `read` colapsa tabs vazios e um membro sem
+  # local_path deslocava os campos — medido na bancada)
+  rows="$(awk '
+    function val(l) { sub(/^[^:]*:[ \t]*/, "", l); sub(/[ \t]+#.*$/, "", l); gsub(/^["\047]|["\047]$/, "", l); return l }
+    function flush() { if (id != "") printf "%s\037%s\037%s\037%s\n", id, lp, rm, vp }
+    /^  - id:/ { flush(); id = val($0); lp = ""; rm = ""; vp = "false"; next }
+    /^    local_path:/ { lp = val($0); next }
+    /^    remote:/ { rm = val($0); next }
+    /^    vendor_push:/ { vp = val($0); next }
+    END { flush() }' <<< "${reg}")"
+  local id lp rm vp rn; local -a byp=() byr=()
+  while IFS=$'\037' read -r id lp rm vp; do
+    [ -n "${id}" ] || continue
+    rn="$(_member_remote_norm "${rm}")" || rn=""
+    [ -n "${lp}" ] && [ "${lp%/}" = "${main}" ] && byp+=("${id}"$'\t'"${rn}"$'\t'"${vp}")
+    [ -n "${rn}" ] && [ "${rn}" = "${purl}" ] && byr+=("${id}"$'\t'"${rn}"$'\t'"${vp}")
+  done <<< "${rows}"
+  if [ "${#byp[@]}" -ge 1 ]; then
+    [ "${#byp[@]}" -eq 1 ] || { echo "dois membros declaram o mesmo local_path"; return 1; }
+    pick="${byp[0]}"; by="local_path"
+    [ "$(cut -f2 <<< "${pick}")" = "${purl}" ] \
+      || { echo "o push iria para ${purl}, que não é o remote do membro '$(cut -f1 <<< "${pick}")'"; return 1; }
+  else
+    [ "${#byr[@]}" -ge 1 ] || { echo "nenhum membro do registro tem o remote ${purl}"; return 1; }
+    pick="${byr[0]}"; by="remote"
+  fi
+  # REMOTE DIVIDIDO: vale pelos dois caminhos — se algum membro com o mesmo remote não consentiu, recusa.
+  # (Só com 2 membros ou mais: com um só, o motivo certo é o "sem vendor_push: true" logo abaixo.)
+  # >>> D_CURE-consent-shared-remote (run_vendor_push_trailer_selftests remove ESTE bloco) >>>
+  if [ "${#byr[@]}" -ge 2 ]; then
+    nok="$(printf '%s\n' "${byr[@]}" | awk -F'\t' '$3!="true"{k++} END{print k+0}')"
+    [ "${nok}" -eq 0 ] || { echo "o remote ${purl} é dividido por ${#byr[@]} membros e ${nok} não consentiu"; return 1; }
+  fi
+  # <<< D_CURE-consent-shared-remote <<<
+  [ "$(cut -f3 <<< "${pick}")" = true ] || { echo "o membro '$(cut -f1 <<< "${pick}")' não tem vendor_push: true"; return 1; }
+  if [ -n "${ONION_MEMBER_ID:-}" ] && [ "$(cut -f1 <<< "${pick}")" != "${ONION_MEMBER_ID}" ]; then
+    echo "ONION_MEMBER_ID=${ONION_MEMBER_ID} não é o membro do alvo ('$(cut -f1 <<< "${pick}")')"; return 1
+  fi
+  printf '%s (casado pelo %s; destino %s)\n' "$(cut -f1 <<< "${pick}")" "${by}" "${purl}"
+}
+
+# Preenche VREMOTE/VREMOTE_OLD. rc 0 segue · 13 divergente · 14 ilegível.
+_vendor_remote_precheck() {  # <TARGET> <SOURCE_ROOT>
+  local T="$1" _mid
+  VREMOTE=""; VREMOTE_OLD=""
+  if [ "${ONION_VENDOR_PUSH:-1}" = 0 ]; then
+    echo "Onion: push da $VENDOR DESLIGADO (ONION_VENDOR_PUSH=0) — a remota não é tocada nesta rodada."; return 0
+  fi
+  VREMOTE="$(_vendor_remote "$T")"
+  if [ -z "${VREMOTE}" ]; then
+    echo "Onion: $VENDOR sem remoto (nem upstream nem 'origin') — fica só local, nada a empurrar."; return 0
+  fi
+  # O consentimento se confere contra o DESTINO deste remoto (a URL de push dele), nunca contra o origin fixo.
+  # >>> D_CURE-vendor-push-consent (run_vendor_push_trailer_selftests remove ESTE bloco) >>>
+  if ! _mid="$(_vendor_push_consent "$T" "$2" "${VREMOTE}")"; then
+    echo "Onion: $VENDOR remota não empurrada: sem consentimento registrado (${_mid}). Para empurrar à mão: git -C \"$T\" push ${VREMOTE} $VENDOR"
+    VREMOTE=""; return 0
+  fi
+  echo "Onion: push da $VENDOR consentido pelo membro ${_mid} — vendor_push: true no registro do core."
+  # <<< D_CURE-vendor-push-consent <<<
+  if ! VREMOTE_OLD="$(_remote_vendor_sha "$T" "${VREMOTE}")"; then
+    echo "ERRO: não consegui ler a $VENDOR em '${VREMOTE}' (ls-remote falhou) — nada foi tocado." >&2
+    echo "      Sem ler a remota não sei se a local está à frente; re-rode com o remoto alcançável, ou ONION_VENDOR_PUSH=0 (declarado no relatório)." >&2
+    return 14
+  fi
+  if [ -z "${VREMOTE_OLD}" ]; then
+    echo "Onion: '${VREMOTE}' não tem a $VENDOR — não crio a branch no remoto do adotante; para publicá-la: git push ${VREMOTE} ${VENDOR}"
+    VREMOTE=""; return 0
+  fi
+  if ! git -C "$T" cat-file -e "${VREMOTE_OLD}^{commit}" 2>/dev/null; then
+    GIT_TERMINAL_PROMPT=0 git -C "$T" fetch -q "$(git -C "$T" remote get-url --push "${VREMOTE}")" "refs/heads/${VENDOR}" 2>/dev/null \
+      || { echo "ERRO: a $VENDOR remota (${VREMOTE_OLD:0:12}) não veio no fetch de '${VREMOTE}' — nada foi tocado." >&2; return 14; }
+  fi
+  # >>> D_CURE-vendor-from-remote (run_vendor_push_trailer_selftests remove ESTE bloco) >>>
+  if ! git -C "$T" rev-parse --verify -q "refs/heads/${VENDOR}" >/dev/null 2>&1; then
+    git -C "$T" branch "$VENDOR" "${VREMOTE_OLD}" >/dev/null 2>&1 \
+      || { echo "ERRO: falhou ao criar a $VENDOR local a partir da remota." >&2; return 14; }
+    echo "Onion: $VENDOR local ausente — criada da remota '${VREMOTE}' (${VREMOTE_OLD:0:12}), a base que os outros clones também têm."
+    return 0
+  fi
+  # <<< D_CURE-vendor-from-remote <<<
+  # >>> D_CURE-vendor-remote-diverged (run_vendor_push_trailer_selftests remove ESTE bloco) >>>
+  if ! git -C "$T" merge-base --is-ancestor "${VREMOTE_OLD}" "refs/heads/${VENDOR}" 2>/dev/null; then
+    echo "ERRO: a $VENDOR remota (${VREMOTE}: ${VREMOTE_OLD:0:12}) NÃO é ancestral da local ($(git -C "$T" rev-parse --short=12 "refs/heads/${VENDOR}")) — nada foi tocado, e nada será forçado." >&2
+    if git -C "$T" merge-base --is-ancestor "refs/heads/${VENDOR}" "${VREMOTE_OLD}" 2>/dev/null; then
+      echo "      A remota está À FRENTE (outro clone atualizou). Traga-a: git -C '$T' branch -f $VENDOR ${VREMOTE_OLD}  — e re-rode." >&2
+    else
+      echo "      As duas DIVERGIRAM: compare: git -C "$T" log --oneline --left-right $VENDOR...${VREMOTE_OLD:0:12} — e decida qual é a vendor." >&2
+    fi
+    return 13
+  fi
+  # <<< D_CURE-vendor-remote-diverged <<<
+  return 0
+}
+# Empurra por ff e confere. rc 0 · 13 recusado por não-ff · 14 outra falha ou conferência que não bate.
+_vendor_remote_push() {  # <TARGET>
+  local T="$1" new now out
+  [ -n "${VREMOTE}" ] || return 0
+  new="$(git -C "$T" rev-parse "refs/heads/${VENDOR}")"
+  # >>> D_CURE-vendor-ffpush (run_vendor_push_trailer_selftests remove ESTE bloco) >>>
+  if [ "${new}" != "${VREMOTE_OLD}" ]; then
+    if ! out="$(GIT_TERMINAL_PROMPT=0 git -C "$T" push --porcelain "${VREMOTE}" "refs/heads/${VENDOR}:refs/heads/${VENDOR}" 2>&1)"; then
+      echo "ERRO: o push da $VENDOR para '${VREMOTE}' foi recusado — sem force; o merge NÃO foi feito:" >&2
+      printf '%s\n' "${out}" | tail -6 | sed 's/^/    /' >&2
+      echo "      Re-rode quando a causa sumir, ou ONION_VENDOR_PUSH=0 para seguir sem tocar a remota (declarado no relatório)." >&2
+      grep -qE 'non-fast-forward|fetch first|\[rejected\]|failed to update ref|cannot lock ref' <<< "${out}" && return 13
+      return 14
+    fi
+  fi
+  # <<< D_CURE-vendor-ffpush <<<
+  # >>> D_CURE-vendor-verify (run_vendor_push_trailer_selftests remove ESTE bloco) >>>
+  if ! now="$(_remote_vendor_sha "$T" "${VREMOTE}")" || [ "${now}" != "${new}" ]; then
+    echo "ERRO: conferência no remoto falhou — ls-remote '${VREMOTE}' devolve '${now:-<nada>}', a local é ${new:0:12}. O merge NÃO foi feito." >&2
+    echo "      Ou ONION_VENDOR_PUSH=0 para seguir sem tocar a remota (declarado no relatório)." >&2
+    return 14
+  fi
+  # <<< D_CURE-vendor-verify <<<
+  if [ "${new}" = "${VREMOTE_OLD}" ]; then
+    echo "Onion: $VENDOR remota (${VREMOTE}) já em ${new:0:12}, igual à local (conferida por ls-remote)."
+  else
+    echo "Onion: $VENDOR remota (${VREMOTE}): ${VREMOTE_OLD:0:12} → ${new:0:12} (fast-forward, conferida por ls-remote)."
+  fi
+  return 0
+}
+
 _update() {  # <TARGET> <SOURCE_ROOT> <PIN> <INTEGRATION_BRANCH>
   local T="$1" SRC="$2" PIN="$3" IB="$4"
   git -C "$T" rev-parse --git-dir >/dev/null 2>&1 || { echo "⚠️  $T não é repo git — update pulado." >&2; return 0; }
@@ -258,6 +508,13 @@ _update() {  # <TARGET> <SOURCE_ROOT> <PIN> <INTEGRATION_BRANCH>
     echo "      Resolva a fonte pelo resolve-update-source.sh (ele entrega a raiz cujo HEAD é o pin)." >&2
     return 2
   fi
+
+  # A remota é lida ANTES de qualquer escrita na vendor (bloco "A ONION/VENDOR REMOTA" acima).
+  local VREMOTE VREMOTE_OLD _rrc=0
+  _vendor_remote_precheck "$T" "$SRC" || _rrc=$?
+  [ "${_rrc}" -eq 0 ] || return "${_rrc}"
+  # A sessão é resolvida uma vez: a nota de "desconhecida" sai aqui, uma só (o durable-commit a calaria).
+  local _trailer=""; [ -f "${HERE}/session-trailer.sh" ] && _trailer="$(bash "${HERE}/session-trailer.sh" --note)"
 
   # Bootstrap de legado (sem vendor): ramifica do commit LIMPO (framework == core@pin-ADOTADO), não do HEAD
   # (que pode ter customização commitada → clobber no 1º merge — spec §8). Fresh-adoption já tem vendor.
@@ -427,6 +684,11 @@ _update() {  # <TARGET> <SOURCE_ROOT> <PIN> <INTEGRATION_BRANCH>
     return 11
   fi
 
+  # A vendor nova vai ao remoto ANTES do merge: push recusado ou conferência que falha param aqui, com a
+  # integração intocada; re-rodar é seguro (a vendor já tem o commit, o durable-commit diz "nada novo").
+  _rrc=0; _vendor_remote_push "$T" || _rrc=$?
+  [ "${_rrc}" -eq 0 ] || return "${_rrc}"
+
   # Merge do onion/vendor na integração (3-way; base comum). Conflito = never-clobber estrutural.
   # ASSINATURA do adotante também no MERGE (2026-10-07): o durable-commit já assinava desde o #943, e
   # este commit, que é o do framework, seguia sem trailer — a sessão do adotante fazia amend à mão.
@@ -437,6 +699,15 @@ _update() {  # <TARGET> <SOURCE_ROOT> <PIN> <INTEGRATION_BRANCH>
 try: print((json.load(open(sys.argv[1])).get("attribution") or {}).get("commit") or "")
 except Exception: print("")' "$T/.claude/settings.json")"
   fi
+  # A linha da sessão (2026-11-07) vai abaixo da assinatura, só quando conhecida (session-trailer.sh, que
+  # nunca inventa; a nota de "sessão desconhecida" já saiu no início do update).
+  # >>> D_CURE-session-trailer-merge (run_vendor_push_trailer_selftests remove ESTE bloco) >>>
+  # A Claude-Session HERDADA da assinatura (de outra sessão) sai; a atual entra se conhecida.
+  if [ -f "${HERE}/session-trailer.sh" ]; then
+    _sig="$(grep -v '^Claude-Session:' <<< "${_sig}" || true)"
+    [ -n "${_trailer}" ] && _sig="${_sig:+${_sig}$'\n'}${_trailer}"
+  fi
+  # <<< D_CURE-session-trailer-merge <<<
   [ -n "${_sig}" ] && _mmsg+=(-m "${_sig}")
   if git -C "$T" merge "$VENDOR" "${_mmsg[@]}" >/dev/null 2>&1; then
     echo "Onion: framework atualizado via merge limpo de $VENDOR (pin ${PIN})."
@@ -461,6 +732,8 @@ except Exception: print("")' "$T/.claude/settings.json")"
 
 case "${1:-}" in
   seed)   shift; [ "$#" -ge 2 ] || { echo "uso: vendor-branch.sh seed <TARGET> <INTEGRATION_BRANCH>" >&2; exit 2; }; _seed "$@" ;;
+  # Expõe a normalização de URL que o consentimento usa, para ser MEDIDA pela bancada no helper real (rc 1 = recusada).
+  --norm-remote) shift; _norm_remote "${1:-}" ;;
   update) shift; [ "$#" -ge 4 ] || { echo "uso: vendor-branch.sh update <TARGET> <SOURCE_ROOT> <PIN> <INTEGRATION_BRANCH>" >&2; exit 2; }; _update "$@" ;;
-  *) echo "uso: vendor-branch.sh {seed|update} ..." >&2; exit 2 ;;
+  *) echo "uso: vendor-branch.sh {seed|update|--norm-remote} ..." >&2; exit 2 ;;
 esac

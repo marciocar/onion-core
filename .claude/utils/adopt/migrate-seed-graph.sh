@@ -12,8 +12,7 @@
 # O QUE FAZ: converte SÓ a semente do Onion, reconhecida pelo marcador do semeador (o caminho fixo,
 # `---` + `graph: onion-adoption` nas duas primeiras linhas, cabeçalho só com as 8 chaves do
 # semeador, exatamente um separador e `meta.id: onion-adoption-*`). O cabeçalho vai para `meta`
-# (graph/title/layer/created/updated/owner → x_*, purpose → purpose, como_usar → note, a mesma
-# forma que o semeador atual escreve e que o adotante fez à mão de acordo com o dono do contrato); as
+# (cada chave → x_<chave>, a regra do `kg_migrate.py keys` do vendor kg-ssot; SAC-583); as
 # datas sem aspas ganham aspas; e os nós INTACTOS do semeador ganham a provenance que o semeador
 # atual declara para eles (o contrato 4.4 a exige; o 2º documento escondia esse MUST). Antes de
 # gravar, prova: (1) um único documento; (2) o conteúdo parseado é o MESMO (o grafo inteiro e cada
@@ -98,8 +97,13 @@ except Exception as e:
 
 SEED = "docs/onion/graph/onion-adoption.kg.yaml"
 HEADER_KEYS = ["graph", "title", "layer", "created", "updated", "owner", "purpose", "como_usar"]
-RENAME = {"graph": "x_graph", "title": "x_title", "layer": "x_layer", "created": "x_created",
-          "updated": "x_updated", "owner": "x_owner", "purpose": "purpose", "como_usar": "note"}
+# O MESMO NOME do `kg_migrate.py keys` do vendor kg-ssot (key_plan: nova = "x_" + chave) — SAC-583, 2026-11-29.
+# O LUGAR segue sendo `meta`, de propósito (o kg_migrate deixa no topo; aqui o cabeçalho é metadado do grafo).
+# A redação anterior (3d561219a, 2026-10-13) mandava purpose→purpose e como_usar→note, divergindo do migrador
+# oficial. A semente ATUAL segue escrevendo meta.purpose e meta.note NATIVOS, com texto dela: são campos do
+# contrato. O texto do cabeçalho ANTIGO é dado legado e vai para x_, como o migrador oficial o trataria. Quem já
+# migrou pelo mapa antigo fica como está (no-op): os dois estados são conformes ao contrato.
+RENAME = {h: "x_" + h for h in HEADER_KEYS}
 SEP = re.compile(r"^---[ \t]*$")
 DATE_LINE = re.compile(r"^(\s*(?:- )?[A-Za-z_]+:[ \t]+)(\d{4}-\d{2}-\d{2})[ \t]*$")
 warns, migrated = [], []
@@ -229,7 +233,7 @@ def _convert_parts(header, body, form):
     new_body = add_provenance(new_body)
     out = ["# Adoção do Onion neste repositório — a semente do KG, migrada" + (" para DOCUMENTO ÚNICO" if form == "v1" else " para o contrato") + " pelo",
            "# /meta:adopt --update (migrate-seed-graph.sh): o cabeçalho do layout antigo" + (" de dois documentos" if form == "v1" else " (chaves no topo)"),
-           "# foi para meta (graph/title/layer/created/updated/owner → x_*, como_usar → note), as datas ganharam",
+           "# foi para meta (cada chave → x_<chave>, a regra do kg_migrate.py keys), as datas ganharam",
            "# aspas e os nós do semeador ganharam a provenance que o semeador atual declara; nenhum dado existente mudou."]
     return "\n".join(out + new_body), None
 

@@ -81,7 +81,10 @@ TODAY="$(_f adopted_at)"
 if [ -z "${TODAY}" ]; then
   TODAY="$(git -C "${DEST}" log -1 --format=%cd --date=short 2>/dev/null || true)"
 fi
-[ -n "${TODAY}" ] || TODAY="(sem data — alvo sem commit e sem stamp)"
+# Sem stamp e sem commit, a data é a da SEMEADURA (o mesmo `date +%F` do write-stamp.sh): é fato medido agora, e o contrato exige AAAA-MM-DD em
+# meta.baseline e verified_at. A redação anterior escrevia "(sem data — ...)" e a semente nascia com 2 MUST
+# (form.pattern.meta.baseline, form.pattern.node.verified_at) — medido em 2026-11-29, SAC-583.
+[ -n "${TODAY}" ] || TODAY="$(date +%F)"
 
 case "${GATE}" in
   proven)   GATE_STATUS="confirmed"
@@ -210,7 +213,7 @@ nodes:
     confidence: 1.0
     verified_at: "${TODAY}"
     verified_against: superficie-do-framework-presente-e-stamp-carimbado
-    trace: "adoção executada por /meta:adopt a partir do core onion-evolve, pin ${PIN}, em ${TODAY}"
+    trace: ".claude/.onion-version"
     label: "DECISÃO: adotar o Onion neste repo (modo \`${MODE}\`), pelo gate que reprova e pelo KG como fonte de estado"
     narrative: "O que se ganha não é o inventário de scripts. As duas metades se sustentam: gate sem grafo protege sintaxe sem memória; grafo sem gate é acervo que ninguém é obrigado a manter honesto."
     provenance:

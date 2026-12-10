@@ -28,6 +28,7 @@
 #             O `--diff` nomeia cada regra de deny nova e os allow do alvo que ela anula (comparação de texto).
 #             Regra listada em deny-retired.tsv sai do alvo, avisada no stderr e nomeada no `--diff`. LIMITE: é por texto,
 #             então regra que o adotante escreveu idêntica à aposentada também sai.
+#             A statusLine é sempre do alvo: nunca vem da fonte; a do alvo fica e o stderr avisa que ela esconde o censo.
 #             IDEMPOTENTE: rodar 2× = no-op na 2ª.
 #
 # Uso       : merge-onion-hooks.sh <source-settings.json> <target-settings.json>
@@ -47,7 +48,12 @@ set -euo pipefail
 _HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 _retired_json() {
   [ -f "${_HERE}/deny-retired-list.sh" ] || { echo "AVISO: leitor da lista de regras aposentadas ausente — nada foi retirado." >&2; echo '[]'; return 0; }
-  bash "${_HERE}/deny-retired-list.sh" "${_HERE}/deny-retired.tsv" | jq -R . | jq -sc .
+  # Uma string por linha, como o `jq -R .` fazia, mas por --arg: o jq até 1.8.1 corrompe o multibyte que cruza
+  # cada bloco de ~4 KiB da entrada crua (corrigido no jq 1.8.2). O --arg existe desde o jq 1.5 (o --rawfile só
+  # no 1.6), e a falha do leitor segue parando o merge, como no pipeline com pipefail. O leitor nunca imprime
+  # linha vazia (o awk pula ^$).
+  local l; l="$(bash "${_HERE}/deny-retired-list.sh" "${_HERE}/deny-retired.tsv")" || return 1
+  jq -nc --arg v "${l}" '$v | split("\n") | map(select(. != ""))'
 }
 
 # ── MODO --diff <antes.json> <depois.json>: o diff de hooks que o RELATÓRIO do --update cola ─────────
@@ -133,6 +139,11 @@ _div="$(jq -nr --slurpfile s "${SRC}" --slurpfile t "${TGT}" \
 _dshape="$(jq -r 'if ((.permissions // {}) | type) != "object" then "permissions" elif (((.permissions // {}).deny // []) | type) != "array" then "permissions.deny" else "" end' "${TGT}" 2>/dev/null || true)"
 [ -n "${_dshape}" ] && echo "AVISO: ${_dshape} do alvo não está na forma esperada — o deny da fonte NÃO foi somado; os hooks foram. Corrija o settings do alvo e rode de novo." >&2
 [ "${_div}" = diverge ] && echo "AVISO: o attribution do alvo difere do da fonte — preservado o do alvo; confira se o padrão de assinatura da família mudou." >&2
+# statusLine (2026-11-21, censo de sessões): é SEMPRE do alvo. O merge parte do alvo e nunca leva a statusLine da
+# fonte (a camada de projeto substitui a do usuário inteira, sem mesclar: levar a da fonte apagaria a de cada pessoa).
+# Alvo que JÁ tem statusLine esconde o censo naquele projeto: preserva e AVISA. A oferta é do offer-statusline.sh.
+_sl="$(jq -r 'if has("statusLine") then "tem" else "" end' "${TGT}" 2>/dev/null || true)"
+[ "${_sl}" = tem ] && echo "AVISO: o settings do alvo já tem statusLine — preservada (é do alvo); ela substitui a do usuário, então o censo de sessões não aparece neste projeto (ver offer-statusline.sh)." >&2
 
 # HOOK APOSENTADO PELO CORE (SAC-145, 2026-10-15): o refresh trata "command que a fonte não tem" como hook PRÓPRIO
 # do alvo, e um hook que o core retirou tem exatamente essa forma. Medido no 1º update depois do #1129 (que
@@ -160,7 +171,18 @@ _retired="$(_retired_json)"
 while IFS= read -r _r; do
   case "${_r}" in
     keep:*) echo "AVISO: regra na lista de aposentadas e ainda na fonte, mantida no alvo: ${_r#keep:}" >&2 ;;
-    drop:*) echo "RETIRADA: regra de deny aposentada pelo core, removida do alvo: ${_r#drop:}" >&2 ;;
+    drop:*) echo "RETIRADA: regra de deny aposentada pelo core, removida do alvo: ${_r#drop:}" >&2
+      # a cobertura de algumas retiradas passou a um HOOK (fix/deny-field-notes-1124): sem ele ligado no alvo, a retirada
+      # afrouxa de verdade. O aviso diz qual hook falta; o merge não o põe à força (a forma do hook segue a regra acima).
+      _hk="$(awk -F'\t' -v r="${_r#drop:}" '$1 == r { if (match($3, /pretooluse-[a-z0-9-]+\.sh/)) print substr($3, RSTART, RLENGTH) }' "${_HERE}/deny-retired.tsv" 2>/dev/null | head -1)"
+      if [ -n "${_hk}" ]; then
+        if jq -e '.disableAllHooks == true' "${TGT}" >/dev/null 2>&1; then
+          echo "AVISO: a cobertura de ${_r#drop:} passou ao hook ${_hk}, e o alvo tem disableAllHooks: a retirada afrouxa a guarda." >&2
+        elif ! jq -e --arg h "${_hk}" '[.hooks.PreToolUse? // [] | .[]?.hooks[]?.command? | select(type == "string") | select(contains($h))] | length > 0' "${SRC}" >/dev/null 2>&1 \
+             || { [ ! -f "${_sdir}/${_hk}" ] && [ ! -f "${_tdir}/${_hk}" ]; }; then
+          echo "AVISO: a cobertura de ${_r#drop:} passou ao hook ${_hk}, que não fica ligado no alvo: a retirada afrouxa a guarda." >&2
+        fi
+      fi ;;
   esac
 done < <(jq -r --argjson r "${_retired}" --slurpfile s "${SRC}" '(($s[0].permissions.deny? // []) | if type == "array" then . else [] end) as $sd | (.permissions.deny? // []) | if type == "array" then .[] | select(. as $x | $r | index($x) != null) | (. as $x | if ($sd | index($x)) != null then "keep:" else "drop:" end) + . else empty end' "${TGT}" 2>/dev/null || true)
 

@@ -28,7 +28,7 @@
 #   --kid         default: o único <member>-N.key.pem do dir (ou, entre vários, o único pinado)
 #   --members     default <raiz>/docs/evolution/federation/members.yaml, se existir
 #   --jwks        default ${A2A_JWKS_DIR:-<este dir>/jwks}
-#   --receiver    default members.yaml[member].a2a.sends_to; senão, o membro kind: source
+#   --receiver    default members.yaml[member].a2a.sends_to (em lista, o 1º elemento); senão, o membro kind: source
 #   --token-file  default <dir>/bridge-token (o bearer; o conteúdo NUNCA é lido para a saída)
 #   --invite      o descritor do convite por membro (F2), sem segredo, que o a2a-invite.sh create gera ao
 #                 lado do token: {member, receiver, expires_at (ISO 8601 com hora e fuso), revoked,
@@ -166,7 +166,9 @@ print("found=" + ("1" if me else "0"))
 a = (me[0].get('a2a') or {}) if me else {}
 a = a if isinstance(a, dict) else {}
 print("keys=" + ",".join(str(k) for k in (a.get('keys') or [])))
-print("sends_to=" + str(a.get('sends_to') or ''))
+st = a.get('sends_to') or ''
+st = (st[0] if st else '') if isinstance(st, list) else st   # lista (SAC-1037): o 1º é o receptor principal
+print("sends_to=" + str(st or ''))
 print("source=" + (str(src[0] or '') if src else ''))
 PY
 )"

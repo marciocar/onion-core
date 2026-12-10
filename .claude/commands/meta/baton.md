@@ -3,14 +3,15 @@ name: baton
 description: |
   O pulso da batuta (baton): mede as sessões vivas do repo e da família, a fila pronta de dono declarado de cada uma, os
   PRs com CI, as worktrees, a carga e o que espera o maestro; pergunta a cada sessão viva o estado em 3 linhas e
-  reporta num formato fixo. Nível 0: só mede e lê. Armável no /loop em modo silencioso (fala só quando muda).
+  reporta num formato fixo. Nível 0: mede, lê e oferta o card pronto (sem despachar). Armável no /loop em modo
+  silencioso (fala quando muda ou quando há oferta pendente).
 category: meta
 tags:
   - orchestration
   - sessions
   - baton
-version: "1.0.0"
-updated: "2026-11-12"
+version: "1.2.0"
+updated: "2026-11-24"
 related_commands:
   - /meta:decide
   - /meta:backlog
@@ -23,7 +24,8 @@ allowed-tools: Read, Grep, Glob, Bash, SendMessage, ListAgents, TodoWrite
 A **batuta (baton)** é a cunhagem da casa para quem rege as sessões. Pedido do maestro em 2026-11-12: «as sessões ficam
 ociosas esperando algo mas poderiam tocar outras tarefas que são necessárias, e a batuta serviria para isso». Este
 comando é a **fase 1**: o medidor, a pergunta às sessões e o relatório fixo. O casamento entre a sessão ociosa e a fila
-pronta, medido por um dia, é a **fase 2**, desenhada aqui e **não** construída (seção «Fase 2»).
+pronta é a **fase 2**, construída em 2026-11-21 (seção «Fase 2»): o backlog do task manager por prefixo de dono, as
+vagas de agente, a oferta que não deixa o `/loop` calar e o `--record` para medir o ganho.
 
 A doutrina vive na [cláusula 7 da doutrina da batuta](../common/prompts/baton-doctrine.md) (o pulso: o que mede, quando
 fala, quem responde, o nível 0, o parado por ordem, puxar e não empurrar). **Referencie, não copie.**
@@ -34,7 +36,7 @@ fala, quem responde, o nível 0, o parado por ordem, puxar e não empurrar). **R
   `docs/evolution/research/automation-levels-2026-11/`, core-only): só mede e lê. Não grava grafo, não despacha, não
   manda tarefa. A pergunta de 3 linhas às sessões é leitura: pede o estado, não dá ordem.
 - **Não empurra tarefa.** Uma sessão `IDLE_WITH_QUEUE` recebe, no máximo, a **oferta** do que é dela por dono declarado
-  (e isso é a fase 2). Quem decide pegar é a sessão dona ou o maestro.
+  (a fase 2). Quem decide pegar é a sessão dona ou o maestro.
 - **Não acorda sessão parada por ordem.** `PARKED` não recebe mensagem. Parar e soltar é ato do maestro, no arquivo de
   estado (abaixo).
 - **Core-only nesta fase.** Ele nasce no conjunto `pending` do `roles.yaml` (vai para fonte e hub, não para
@@ -60,6 +62,7 @@ que não foi medido: **ausência de linha com lacuna não é zero**. Os PRs, as 
 |---|---|---|
 | `ACTIVE` | o harness diz busy, ou houve atividade há menos de `--idle-min` (20) | pergunta o estado em 3 linhas |
 | `IDLE_WITH_QUEUE` | ociosa e com fila pronta de dono declarado (nó `open` com `owner:` dela, pergunta reservada por ela, PR da branch dela) | pergunta o estado e **cita** a fila dela; não manda fazer |
+| `IDLE_WITH_BACKLOG` | ociosa, sem fila no grafo, e com card aberto do task manager cujo título começa pelo prefixo dela (`[core]`, `[kg-ssot]`…) | pergunta o estado e **cita** os cards (a oferta); não manda fazer |
 | `IDLE_NO_QUEUE` | ociosa e sem fila declarada | pergunta o estado; a falta de fila vai para o maestro |
 | `PARKED` | linha viva no `parked.tsv` | **não** manda mensagem; reporta o motivo e o prazo |
 | `UNREACHABLE` | pid morto, sessão de fundo sem processo, farol órfão, ou farol vivo fora da lista do harness | não pergunta; reporta |
@@ -72,6 +75,42 @@ escrita além do teto), `AGENT_RUNNING`, `AGENT_DONE` (texto final, relatório e
 `AGENT_UNMEASURED` (transcript ilegível). A classe mede o **sintoma**, não a causa: diz em que comando travou (redigido),
 não por quê, nem se o processo ainda vive; ferramenta longa legítima também passa do teto. Diante de um `AGENT_STALLED`, olhe o comando pendente e
 reporte à sessão dona; não mate nem reinicie o agente por ela.
+
+Higiene das sessões (cláusula 9 da doutrina, `D_SESSION_HYGIENE_TMUX_WORKTREE_1114`), por processo interativo vivo:
+`SESSION_STOPPED` (estado T no `/proc/<pid>/stat`), `SESSION_NOT_IN_TMUX` (sem a chave `TMUX` no ambiente do `claude` e sem
+tmux na árvore), `SESSION_SAME_CHECKOUT` (duas interativas no mesmo topo git) e `SESSION_CAP` (acima de `--max-interactive`,
+padrão 10, a decisão vigente `D_SESSION_CAP_10_PLUS_5_AGENTS_1119`, que superou o teto 8 de
+`D_SESSION_CAP_8_AND_TMUX_MIGRATION_1116`). O número mora num lugar só, `SESSION_CAP_DEFAULT` no medidor;
+`bash .claude/validation/baton-pulse.sh --check-cap` confere a decisão no grafo, o medidor e esta página, e a bancada
+o roda. Cada aviso traz a cura como texto; reporte-a à sessão dona ou ao maestro, nunca a execute por eles.
+
+Fundo nativo (2026-11-24, Claude Code 2.1.331), lido da lista de peers pela regra única de «viva»
+(`.claude/utils/orchestration/session-liveness.sh`: interativa listada, ou de fundo **com** pid vivo; o `state` não
+decide), a mesma que o abridor de sessões usa:
+
+| Aviso | Quando (medido) | Cura (texto; ninguém a roda por você) |
+|---|---|---|
+| `SESSION_NATIVE_BG_LONG_DUTY` | sessão de fundo nativo **viva** que é dona de peça ou de batuta: `owner_session` do registro de posse (`members.yaml` e lista privada, pelo nome sem o sufixo « (N)» ou pela pasta), dona de peça, rótulo no `owners.tsv`, concessão no `grants.tsv`, ou a sessão do core | `claude stop <id> && bash ops/session-open.sh <nome> --resume <id>` (core-only): volta ao tmux e recupera o canal da campainha |
+| `SESSION_STALE_BG_RECORD` | registro de fundo **morto** (sem pid) sem sinal de vida (startedAt ou mtime do transcript) há mais de 24 h | `claude rm <id>`: **ato do maestro**; o pulso só oferece, nunca roda |
+
+Por que: a tecla `←` manda a sessão ao fundo como cópia de id novo, nascida de um `claude bg-spare` genérico **sem** a
+flag do canal da campainha, e o daemon de fundo é transitório (sai sem clientes; aposenta sessão ociosa). Sessão de
+serviço longo fica no tmux; o fundo nativo é para tarefa curta e para trocar de terminal. Não medido no 2.1.331: que
+a retomada depois do `claude stop` mantém o mesmo id e que `stop`, `attach` e `rm` aceitam o id curto que o harness lista.
+
+Trava do ciclo (SAC-577, peça A = SAC-589, 2026-11-29): por worktree do repo, o veredito do critério ÚNICO
+`.claude/validation/cycle-classify.sh` (importante × trivial: o diff decide; `Trivial: <motivo>` no PR é o caminho
+leve; o prefixo `docs:`/`chore:` não rebaixa). `CYCLE_IMPORTANT_NO_SESSION` = branch com trabalho fora de doc e
+projeção e sem `.claude/sessions/<slug>/`. É **aviso, nunca bloqueio**: só a worktree recente (HEAD com menos de 7
+dias) ou com sujeira entra; a que já está na base (o patch aplica ao contrário) sai contada como resíduo. Desde o SAC-855
+a varredura roda com 4 workers (`BATON_CYCLE_JOBS`) e teto de 90 s, e a worktree velha e limpa nem roda o critério: sai
+na contagem «sem rodar o critério (pré-filtro)». Cura (texto):
+`/engineer:start <card>` naquela worktree. A peça C (regra do lint) chama o mesmo critério; não o reescreva.
+
+Pastas de config declaradas: a sessão que roda com `CLAUDE_CONFIG_DIR` próprio (o hub, por exemplo) não aparece na
+lista de peers padrão nem em `~/.claude/projects`. Declare a pasta em `~/.local/state/onion/baton/config-dirs.tsv` (um
+caminho por linha) ou em `BATON_CONFIG_DIRS` (separada por `:`), e o pulso lê dela só a lista de peers e o `stat` dos
+transcripts. Os subagentes dessas sessões ficam fora por desenho: medi-los exigiria ler o conteúdo.
 
 ## Procedimento
 
@@ -103,7 +142,42 @@ reporte à sessão dona; não mate nem reinicie o agente por ela.
 ## Modo `/loop` (o pulso recorrente)
 
 Arme com `/loop /meta:baton --quiet` em **modo dinâmico** (sem intervalo: o modelo marca o próprio ritmo). O padrão de
-mercado é **evento primeiro, batimento de reserva**:
+mercado é **evento primeiro, batimento de reserva**.
+
+**Cada batida roda o medidor de verdade (SAC-584, 2026-11-29).** Na noite de 29/11 o `/loop` disparou a cada ~30 min e a
+sessão trocou o medidor por consultas avulsas de `gh`: o `baton-pulse.sh` nunca rodou, a oferta nem apareceu, e o core
+ficou 5 h ocioso com carga abaixo de 3 e backlog cheio. Palavra do maestro, verbatim: «mais que memoria tem que virar
+maquinaria, o proprio loop estava rodando e voce nao fez nada». A regra:
+
+1. Todo disparo do `/loop` do `/meta:baton` roda `bash .claude/validation/baton-pulse.sh . --quiet --last-sha <sha>
+   --self "$CLAUDE_CODE_SESSION_ID"`. Consulta avulsa (`gh`, `ls`, leitura de arquivo) não substitui a batida.
+2. Saiu linha `DESPACHAR: <card> …`: a sessão **despacha no mesmo turno** (abre o agente nomeado para o card) ou
+   **registra no card por que não despacha** (`bash .claude/utils/task-manager/tm.sh comment.add <card> "não despacho
+   porque …"`). Calar não é opção.
+3. Quem cobra é o hook de fim de turno `.claude/hooks/stop-baton-dispatch-guard.sh` (hooks.Stop do `settings.json`).
+   Ele barra o turno do `/loop` que não rodou o medidor, e o turno cujo pulso exigiu DESPACHAR sem agente aberto nem
+   registro no card. O pulso grava o que exigiu em `~/.local/state/onion/baton/last-pulse-<sessão>.tsv`, e o hook lê
+   esse carimbo. O mesmo turno barra no máximo 3 vezes (teto anti-laço, dito no stderr). `ONION_BATON_STOP_GUARD=off`
+   desliga, como escape declarado.
+4. **Escada de escalada (SAC-599).** Card pronto desta sessão que não cabe na vaga própria desce os degraus, decidido
+   pela CARGA primeiro: vaga de agente própria livre → `DESPACHAR`; vagas cheias e sessão par ociosa dona do card (o
+   rótulo dela casa o prefixo do título) → `ESCALATE_PEER`, com a mensagem pronta para mandar à par; nenhuma par, card
+   P1 ou P2 e as interativas abaixo do teto → `ESCALATE_NEW_SESSION`, com o comando da sessão temporária; carga ≥ 12,
+   teto de sessões ou card abaixo de P2 → `ESCALATE_WAIT`, com a causa. As duas do meio saem no topo da batida como
+   linha de ação exigida, e o hook de fim de turno cobra: a mensagem à par (SendMessage) ou o abridor da sessão, ou o
+   registro no card de por que não. Abrir agente não cumpre a escada, porque as vagas estavam cheias.
+5. **Teto de ativos do Linear (SAC-727, 2026-12-03).** O plano grátis do Linear para em 250 ativos, e em 02/12 o teto
+   barrou criação de card duas vezes. No core, a batida do `/loop` acrescenta `--linear-archive-apply` ao comando do
+   item 1. Com a flag, o pulso chama o `ops/linear-archive.sh --apply` (core-only), que age só acima de 230 ativos:
+   - faz o backup integral (`tm.sh item.read`) de todos os candidatos em
+     `~/.local/share/onion/linear-backup-<data>/`, ANTES do primeiro arquivamento;
+   - arquiva só os concluídos e cancelados fechados há pelo menos 24 h;
+   - nunca arquiva card aberto, épico com fatia aberta (conferido na lista e de novo na releitura integral) nem fatia
+     de card ainda aberto;
+   - se um backup falha, nada é arquivado na rodada.
+
+   Sem a flag, a seção «Teto de ativos do Linear» é dry-run: diz quantos ativos há e o que arquivaria. No `--quiet`,
+   «nada a fazer» cala. Cache de 10 min; `--no-backlog` desliga a seção.
 
 - **Gatilho principal é evento:** fim de tarefa de um agente, a campainha (sinal novo), PR mergeado ou com CI vermelho,
   resposta de sessão. Chegou evento, rode o pulso.
@@ -116,7 +190,15 @@ mercado é **evento primeiro, batimento de reserva**:
   sem relatório). Com mudança, ele
   lista o que mudou, as `IDLE_WITH_QUEUE` e os PRs com CI vermelho; só então siga o procedimento acima, e só para as
   sessões que mudaram. Guarde o `sha` da saída para a próxima batida. Isto evita a fadiga de alerta.
-- **No /loop o pulso também não empurra:** a oferta de fila é a fase 2, e a sessão `PARKED` segue sem mensagem.
+- **Oferta pendente não cala:** enquanto houver `IDLE_WITH_BACKLOG` ou vaga de agente com card pronto, a batida fala
+  mesmo com o sha igual, e lista cada oferta (card, dono, sessão).
+- **DESPACHAR é ação exigida (SAC-584, 2026-11-29):** quando há vaga livre (a sessão ociosa dona do card, ou vaga de
+  agente desta sessão), o load de 1 min está abaixo do RESUME da régua do lease (12) e o card é pronto do dono, a oferta
+  sai como `DESPACHAR: <card> …` na **primeira linha** da saída (no `--tsv`, `dispatch`), e a batida não cala enquanto ela
+  existir. A sessão que lê a linha despacha o card (agente nomeado ou a própria sessão) ou diz por que não; ignorar a
+  linha é o defeito medido na noite de 29/11 (5 h ociosa com carga abaixo de 3). O pulso segue nível 0: ele exige, a
+  sessão despacha.
+- **No /loop o pulso também não empurra:** a oferta é informação, e a sessão `PARKED` segue sem mensagem.
 
 ## Estado declarado pelo maestro (lido, nunca escrito por este comando)
 
@@ -127,14 +209,72 @@ Em `~/.local/state/onion/baton/` (ou `BATON_STATE_DIR`), fora do repo, por usuá
 - `owners.tsv` — `id|nome|cwd<TAB>rótulo`, quando o rótulo derivado (nome, pasta, pasta sem `onion-`, `core` para o
   checkout da fonte) não casa o `owner:` dos grafos. O pulso lista a fila sem sessão casada justamente para isso.
 
-## Fase 2 (desenhada, não construída) — o destino (peça 5, especificada)
+## Fase 2 (construída em 2026-11-21) — a oferta e a medida (peça 5)
 
-O pulso **não grava** nada por padrão (nível 0). A fase 2 casa a sessão ociosa com a fila e mede o ganho por um dia. O
-destino proposto é um **TSV de pulsos** em `~/.local/state/onion/baton/pulses.tsv`, uma linha por sessão por batida:
-`epoch · sha · sessão · classe · minutos ociosa · tamanho da fila · oferta feita (sim/não) · aceita (sim/não)`. A
-grandeza é **horas ociosas com fila** antes e depois da oferta. A gravação entra como flag explícita (`--record`) quando
-a fase 2 for aprovada, nunca ligada por padrão; o nó da fase está no grafo da forja
-(`docs/evolution/research/forge-baton-2026-11/`, core-only).
+Três partes, todas no `baton-pulse.sh`, todas de nível 0 (medem e informam; ninguém é despachado):
+
+- **Backlog por prefixo de dono (SAC-507).** O medidor lê os cards abertos do task manager por
+  `tm.sh item.list --state-type backlog,unstarted,triage --limit 500` (o teto vem de `BATON_BACKLOG_LIMIT`; era 100 até 2026-11-29, quando havia 231 abertos e a batida via menos da metade). O brief pedia `search.query ""`, mas a revisão
+  isolada mediu que essa busca traz 100 cards abertos e fechados misturados e esconde os abertos mais antigos. O `tm.sh`
+  lê a chave do `.env` como dado; o pulso não abre o `.env`. Hoje só o adapter do Linear tem o verbo: nos outros
+  providers a leitura falha e vira lacuna. Card cujo título começa por `[<rótulo>]` (ou `[a/b]`, para dois donos) é
+  trabalho pronto da sessão com esse rótulo. Título com «· maestro» ou «bloqueado no maestro» espera o maestro e não
+  conta. Em andamento (`started`) também não conta, porque já tem quem toque. Um card é ofertado uma vez só, e a sessão
+  ociosa vem antes da vaga de agente. **Uma leitura por batida no máximo**, com cache curto em
+  `~/.local/state/onion/baton/backlog-cache-<repo>.json` (300 s, `BATON_BACKLOG_TTL_S`; arquivo só do usuário, gravado só
+  se a resposta é JSON com a lista de cards). Leitura que falha é lacuna declarada, nunca «zero cards». Só o rc entra no
+  sha (assim a queda do provedor não faz a batida falar a cada vez); o stderr sai num aviso, com token mascarado.
+  `--no-backlog` desliga. Teto declarado: 500 cards abertos (`BATON_BACKLOG_LIMIT`); bateu nele, o pulso avisa.
+- **Vagas de agente.** O teto é 5 (`AGENT_CAP_DEFAULT`, da mesma `D_SESSION_CAP_10_PLUS_5_AGENTS_1119`; o `--check-cap`
+  confere «5 agentes» no rótulo). As vagas da sessão `--self` são 5 menos os `AGENT_RUNNING` dela. O `AGENT_STALLED` sai
+  no aviso dele e não ocupa vaga: medido em 2026-11-21, a sessão do core tinha parados de dias atrás, que zerariam as
+  vagas. Vaga livre com card pronto da própria sessão é oferta. Sem `--self`, as vagas são lacuna.
+- **Data é previsão (cláusula 11 da doutrina).** Card com `dueDate` futura e nó `open` com `x_due` futura são trabalho
+  pronto e saem na oferta como «adiantável (prevista <data>)». Só são espera quando o título, o corpo do card ou o
+  rótulo e a narrativa do nó trazem o marcador da causa que trava («aguarda», «bloqueado no maestro», «· maestro»,
+  «pré-registro», «janela de observação», «gatilho»); aí saem da fila e entram na contagem de espera declarada. A sessão
+  `IDLE_WITH_QUEUE` com nó adiantável também recebe a oferta, e a batida não cala enquanto ela existir.
+- **Cache do parse dos subagentes (SAC-855, 2026-12-06).** O pulso lê os transcripts de subagente das sessões vivas
+  (o parse inteiro, para achar `tool_use` sem `tool_result`). Medido em 06/12, isso custava 64 s de 196 s por batida,
+  quase tudo em agente já terminado. O resultado do parse fica em `~/.local/state/onion/baton/agent-parse-cache.json`
+  (0600, gravação atômica), por caminho, com a chave `(st_size, st_mtime_ns)`: o transcript só cresce por append, que
+  muda os dois. O cache leva o sha do próprio `baton-pulse.sh` (`BATON_SELF_SHA`): mudou o código, o cache inteiro se
+  descarta. Entrada sem as chaves que a classe lê, ou arquivo truncado, relê o transcript (nunca derruba o pulso).
+  A seção de subagentes diz «cache do parse: N/M acertos» ou «desligado»; `BATON_AGENT_CACHE=0` desliga. Limite
+  declarado: reescrita com o mesmo tamanho e o mesmo mtime em nanossegundos não é vista.
+- **Oferta e `/loop` (SAC-508).** No `--quiet`, a batida não cala enquanto houver oferta (veja «Modo `/loop`»).
+- **`--record` (SAC-509, desligado por padrão).** Acrescenta a `~/.local/state/onion/baton/pulses.tsv` (0600) uma linha
+  por sessão: `epoch · sha · sessão (nome·sid) · classe · min ociosa · fila · backlog · oferta (yes/no) · aceita`. Fila e
+  backlog vão em colunas separadas, e quem não pode pegar (`PARKED`, `UNREACHABLE`) sai com backlog 0. A coluna «aceita» sai `-`:
+  o pulso não vê se a sessão pegou o card; a aceitação se lê cruzando batidas (o card sai do backlog, a classe vira
+  `ACTIVE`). A grandeza é **horas ociosas com trabalho pronto** antes e depois da oferta. O nó da fase está no grafo da
+  forja (`docs/evolution/research/forge-baton-2026-11/`, core-only).
+
+## Retrato e alarmes locais (SAC-615, 2026-12-07)
+
+- **`--snapshot`.** Roda o `--tsv` uma vez e grava em `~/.local/state/onion/baton/` (ou `BATON_STATE_DIR`) o
+  `pulse-latest.tsv` (1ª linha = o cabeçalho fixo `SNAPSHOT_HEADER`, última = `sha`) e o `pulse-latest.meta`
+  (`at` ISO UTC com segundos, `rc`, `sha` do medidor, `duration_s`, `state_sha`, `lines`), por temporário e rename,
+  modo 0600. Rodada que falha, sai parcial (sem a linha `sha`) ou muda o cabeçalho **não substitui** o retrato
+  anterior: grava só `pulse-last-fail.meta` e sai ≠ 0. O consumidor é o painel da vps-ops (`tools/panel/gen-panel.py`,
+  bloco «pulso»: vermelho com mais de 25 min ou `rc ≠ 0`), que lê o retrato e nunca roda o pulso. Sem a lista de peers
+  (o `claude` fora do PATH, por exemplo) o retrato é gravado **degradado**: `rc=3` e `degraded=` no meta, nunca
+  `rc=0` sobre um pulso que não viu as sessões. A falha só fica em `pulse-last-fail.meta`, que o painel ainda não lê:
+  ele acusa a falha pela idade do retrato (25 min). Não combina com
+  `--markdown`, `--quiet` nem `--check-cap` (rc 2).
+- **O relógio é do maestro.** `ops/baton-pulse-timer.sh status | install [--apply] | uninstall [--apply]` (core-only)
+  grava `onion-baton-pulse.service` e `.timer` de usuário (a cada 10 min). Sem `--apply` é dry-run; o `--apply` é
+  `ato` no `ops/moat-targets.tsv` e o hook do MOAT o veta pela sessão (core-only)
+  — o maestro roda o install com `--apply` pelo `!`. Nível 0 (só mede), `D_AUTOMATION_LEVELS_0_TO_2_SCHEDULED_1111`.
+- **Alarmes locais.** O pulso lê `~/.local/state/onion/alarms/` (ou `BATON_ALARM_DIR`) pelo contrato
+  `docs/alarms/README.md` do onion-vps-vaultwarden (SAC-894), como leitor declarado; só lê, nunca apaga. Fonte
+  esperadas: as de `ops/alarm-sources.txt` do checkout (core-only; hoje `offsite-vaultwarden`). No adotante
+  não há o arquivo e o pulso não espera fonte nenhuma (`BATON_ALARM_SOURCES` troca na bancada). Sem a pasta, a fonte
+  esperada sai «sem sucesso registrado» dizendo que a pasta não existe. `<fonte>.json` = falha
+  aberta (vale sobre o `.last-ok`); `.json` ilegível ou fora do contrato = falha aberta também; `.last-ok` com mais de
+  26 h = homem-morto; nenhum dos dois = «sem sucesso registrado»; nome com ponto é temporário e se ignora; fonte fora
+  da lista = «não declarada». Cada alarme sai como `ALARME: <fonte> · <classe> · <detalhe>` em «Com o maestro», no
+  `--tsv` (kind `alarm`) e no `--quiet`, onde não deixa a batida calar enquanto existir.
 
 ## Peça 4 (orquestração faseada): ausente por desenho
 
@@ -151,8 +291,10 @@ diretório de estado com gravação, e aí a lente se deriva do caminho.
 
 ## O que este comando NÃO faz
 
-- Não despacha, não atribui e não manda fazer; não acorda `PARKED`; não grava grafo nem estado.
-- Não lê transcript: o mtime é `stat`. Não lê `.env` nem segredo.
+- Não despacha, não atribui e não manda fazer; não acorda `PARKED`; não grava grafo. Estado só com `--record` (o TSV
+  de pulsos), o cache do backlog e o cache do parse dos subagentes, todos fora do repo.
+- Não lê transcript de sessão: o mtime é `stat`. Lê o de subagente (para o `tool_use` pendente) e guarda o resultado no
+  cache do parse. Não lê `.env` nem segredo.
 - Não substitui o [`/meta:decide`](decide.md): o pulso diz quem está parado e com o quê; decidir é lá.
 - Não mede o que o harness e o git não veem: uma sessão que só espera um processo longo sai ociosa quando a lista de
   peers não foi lida (com ela, o «busy» vence). Ver o teto no cabeçalho do medidor.

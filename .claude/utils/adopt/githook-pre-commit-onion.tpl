@@ -64,7 +64,18 @@ fi
 
 # (2) lint-staged do projeto (eslint/prettier nos arquivos staged). WORKTREE-PROOF:
 #     só roda se node_modules + binário existem (senão skip gracioso, NÃO ENOENT).
-if [ -x "${REPO_ROOT}/node_modules/.bin/lint-staged" ]; then
+# ── O lint-staged fica fora de TODO commit de merge (SAC-1023, decisão do core) ──
+# O lint-staged julga e formata o que VOCÊ stageou; o delta de um merge é trabalho já commitado e gateado na origem.
+# Rodá-lo ali reescrevia o que chega (medido: o prettier --write de um adotante real reescreveria 613 de 662
+# arquivos md/json/yml do .claude/ vindos do --update, e o mesmo em todo `git merge develop` depois). É o padrão
+# de mercado: husky e lint-staged não instalam pre-merge-commit. Commit de merge = o pre-merge-commit
+# (ONION_PRE_MERGE_COMMIT=1, o git ainda não gravou o MERGE_HEAD) ou qualquer commit com MERGE_HEAD. O
+# lint-artifacts acima e o commit-msg rodam sempre. LIMITE: nada que se stageie durante um merge pendente (o
+# conflito resolvido à mão, ou mudança do maestro antes de concluir) passa pelo lint-staged; a rede é o CI do adotante.
+_onion_mh="$(git rev-parse -q --verify MERGE_HEAD 2>/dev/null || true)"
+if [ "${ONION_PRE_MERGE_COMMIT:-}" = 1 ] || [ -n "${_onion_mh}" ]; then
+  echo "⏭️  lint-staged pulado: commit de merge (${_onion_mh:-em curso sobre HEAD $(git rev-parse -q --verify HEAD 2>/dev/null || echo '?')}), julgado pelo lint-artifacts."
+elif [ -x "${REPO_ROOT}/node_modules/.bin/lint-staged" ]; then
   echo "🧹 pre-commit — lint-staged…"
   if ! ( cd "${REPO_ROOT}" && node_modules/.bin/lint-staged ); then
     echo ""

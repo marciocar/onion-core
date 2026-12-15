@@ -19,6 +19,9 @@
 # commit --no-verify por DEFAULT (worktree legacy sem node_modules: husky/lint-staged daria ENOENT e
 # REVERTERIA); ONION_DURABLE_VERIFY=1 roda o gate do alvo (o --update/--promote-hub em branch dedicada).
 # Gracioso: DEST não-git → aviso + exit 0. Nada a commitar → exit 0 (idempotente).
+# Merge PENDENTE (o --update, SAC-1023): conclui o merge da onion/vendor com o MERGE_MSG e os hooks ligados. Exit 4,
+#   sem tocar no merge: BR diferente da branch do merge (nunca troca de branch), MERGE_HEAD que não é o tip da
+#   onion/vendor (merge alheio) ou arquivo ainda em conflito.
 # ONION_REQUIRED_LIST=<arquivo> (opcional; ONION_REQUIRED_NUL=1 = separado por NUL): caminhos que TÊM de estar no commit — staja com
 #   `-f` (atravessa .gitignore) e confere depois; faltou algum → exit 3 nomeando. Ver o bloco abaixo.
 # Determinístico, sem jq. Exercitado por lint-selftest.sh (run_durable_commit_selftests).
@@ -38,9 +41,34 @@ bash "$(dirname "${BASH_SOURCE[0]}")/assert-dest.sh" "${DEST}" || exit 2
 
 # Branch do commit: entra se já existe, cria a partir do HEAD atual senão. A working tree segue INTACTA
 # (só ganha ponteiro de branch + o commit) — NÃO é vendor-branch "que se usa direto".
-git -C "${DEST}" rev-parse --verify "${BR}" >/dev/null 2>&1 \
-  && git -C "${DEST}" checkout "${BR}" >/dev/null 2>&1 \
-  || git -C "${DEST}" checkout -b "${BR}" >/dev/null 2>&1
+# MERGE PENDENTE (o --update do vendor-branch.sh, SAC-1023): o commit durável CONCLUI o merge, nunca troca de
+# branch. Medido: `checkout -b` com merge pendente apaga o MERGE_HEAD calado e o commit sai com um pai só.
+_merging=0
+if git -C "${DEST}" rev-parse -q --verify MERGE_HEAD >/dev/null 2>&1; then
+  _merging=1
+  # Só o merge do FRAMEWORK se conclui aqui (MERGE_HEAD == tip da onion/vendor, por sha): um merge alheio na mesma
+  # branch seria concluído com a mensagem e o gate errados (2ª passada do SAC-1023, achado 6).
+  _mh="$(git -C "${DEST}" rev-parse -q --verify MERGE_HEAD 2>/dev/null || true)"
+  _vt="$(git -C "${DEST}" rev-parse -q --verify refs/heads/onion/vendor 2>/dev/null || true)"
+  if [ "${_mh}" != "${_vt}" ]; then
+    echo "ERRO: há um merge pendente em ${DEST} que NÃO é o da onion/vendor (MERGE_HEAD ${_mh:0:12}) — o commit durável não conclui merge alheio. Conclua-o ou aborte com 'git merge --abort' e re-rode." >&2
+    exit 4
+  fi
+  if [ -n "$(git -C "${DEST}" diff --name-only --diff-filter=U 2>/dev/null)" ]; then
+    echo "ERRO: o merge da onion/vendor em ${DEST} ainda tem arquivos em CONFLITO — resolva os marcadores e 'git add', depois re-rode o commit durável:" >&2
+    git -c core.quotePath=false -C "${DEST}" diff --name-only --diff-filter=U | sed 's/^/    /' >&2
+    exit 4
+  fi
+  _cur="$(git -C "${DEST}" symbolic-ref --short -q HEAD || true)"
+  if [ "${_cur}" != "${BR}" ]; then
+    echo "ERRO: há um merge pendente em ${DEST} na branch '${_cur:-<HEAD destacado>}', e o commit durável foi pedido em '${BR}' — trocar de branch apagaria o merge. Conclua na branch do merge (BR=${_cur}) ou aborte com 'git merge --abort'." >&2
+    exit 4
+  fi
+else
+  git -C "${DEST}" rev-parse --verify "${BR}" >/dev/null 2>&1 \
+    && git -C "${DEST}" checkout "${BR}" >/dev/null 2>&1 \
+    || git -C "${DEST}" checkout -b "${BR}" >/dev/null 2>&1
+fi
 
 # Stage SÓ a superfície Onion (never-clobber do staging do maestro — produto fica de fora).
 # Inclui os ARTEFATOS GERADOS na adoção (CLAUDE.md, inventário, .gitattributes, contextos de domínio) —
@@ -142,7 +170,7 @@ if [ -n "${ONION_REQUIRED_LIST:-}" ]; then
 fi
 
 # Guard nada-a-commitar (re-run idempotente).
-if git -C "${DEST}" diff --cached --quiet 2>/dev/null; then
+if [ "${_merging}" = 0 ] && git -C "${DEST}" diff --cached --quiet 2>/dev/null; then
   echo "Onion: nada novo a commitar (instalação já durável em ${BR})."
   exit 0
 fi
@@ -185,9 +213,35 @@ _msg=(-m "chore(onion): ${_subj}")
 # gate do Onion instalado, numa branch dedicada que vai a PR — ali pular o gate é pular a única
 # checagem local do adotante. Com VERIFY=1 o hook roda; se ele recusa, o erro dele é mostrado e o
 # exit é 1: a mudança fica aplicada e NÃO commitada na branch dedicada, à vista, para o maestro curar.
+# Concluir o merge do framework: a mensagem é a que o vendor-branch.sh gravou no MERGE_MSG (assunto, assinatura do
+# adotante e a linha da sessão), não a de instalação.
+_gcc=()
+if [ "${_merging}" = 1 ]; then
+  _mm="$(git -C "${DEST}" rev-parse --path-format=absolute --git-path MERGE_MSG 2>/dev/null || true)"
+  # --cleanup=strip: depois de um conflito o MERGE_MSG traz o bloco «Conflicts:» comentado, e é o git quem o tira com
+  # o core.commentChar do adotante (um awk nosso só conhecia o «#»: 4ª passada do SAC-1023). O strip explícito anula o
+  # commit.cleanup=scissors; a tesoura sai por ser comentário. Com core.commentChar=auto o merge grava «#», mas o
+  # commit escolheria outro caractere (a mensagem já tem «#») e não tiraria nada: fixa-se o «#» (5ª passada).
+  # LIMITE declarado: linha da assinatura do adotante que COMECE com o commentChar também sai.
+  [ -n "${_mm}" ] && [ -s "${_mm}" ] && _msg=(--cleanup=strip -F "${_mm}")
+  # o git aceita o valor sem caixa (AUTO, Auto)
+  case "$(git -C "${DEST}" config --get core.commentChar 2>/dev/null || true)" in [Aa][Uu][Tt][Oo]) _gcc=(-c core.commentChar='#') ;; esac
+fi
 _nv=(--no-verify)
 [ "${ONION_DURABLE_VERIFY:-0}" = 1 ] && _nv=()
-_cout="$(git -C "${DEST}" commit "${_nv[@]}" "${_msg[@]}" 2>&1)" \
+[ "${_merging}" = 1 ] && _nv=()   # concluir o merge do framework: o gate do alvo roda SEMPRE (SAC-1023)
+# pre-commit ATIVO que não é o do Onion (husky encadeado, sidecar): ele roda sobre o delta inteiro do framework, e um
+# formatador nele (lint-staged + prettier --write) o reescreveria; só o template do Onion pula o lint-staged no merge.
+# Os hooks seguem ligados (pulá-los reabriria o merge sem gate do adotante cujo husky encadeia o Onion): o risco é DITO.
+if [ "${_merging}" = 1 ]; then
+  _hk="$(git -C "${DEST}" rev-parse --path-format=absolute --git-path hooks 2>/dev/null || true)"
+  if [ -n "${_hk}" ] && [ -f "${_hk}/pre-commit" ] && ! grep -qF 'Onion — pre-commit hook NATIVO' "${_hk}/pre-commit" 2>/dev/null; then
+    echo "⚠️  Onion: o pre-commit ativo (${_hk}/pre-commit) não é o do Onion e roda sobre o framework que chega; se ele formata (lint-staged), ponha .claude/ no .prettierignore e no ignore do eslint antes de concluir." >&2
+  fi
+fi
+# ${a[@]+"${a[@]}"}: array VAZIO sob `set -u` é «unbound variable» no bash 3.2 (macOS) e 4.3; o _gcc é vazio fora do
+# commentChar=auto e o _nv sob VERIFY=1 e no merge pendente (6ª passada do SAC-1023, medido nos dois bashes).
+_cout="$(git ${_gcc[@]+"${_gcc[@]}"} -C "${DEST}" commit ${_nv[@]+"${_nv[@]}"} "${_msg[@]}" 2>&1)" \
   && { echo "Onion: instalação commitada em ${BR} (durável — imune a descarte de working-tree)$([ "${#_nv[@]}" = 0 ] && echo '; gate do alvo RODOU')."; exit 0; } \
   || { echo "⚠️  commit durável falhou em ${DEST} (${BR})$([ "${#_nv[@]}" = 0 ] && echo ' — o GATE do alvo recusou; a mudança segue aplicada e não commitada nesta branch')." >&2
        printf '%s\n' "${_cout}" | tail -15 | sed 's/^/    /' >&2; exit 1; }

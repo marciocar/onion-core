@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # =============================================================================
-# install-onion-githook.sh — Provisiona o pre-commit NATIVO do Onion no adotado
+# install-onion-githook.sh — Provisiona o pre-commit (e o pre-merge-commit) NATIVO do Onion no adotado
 #
 # Propósito : Padronizar o hook de pre-commit dos adotantes no MESMO mecanismo
 #             que o core Onion usa — git hook NATIVO via `core.hooksPath .githooks`,
@@ -88,6 +88,43 @@ else
   fi
 fi
 
+# (1b) Provisiona o pre-merge-commit (SAC-1023): o merge SEM conflito chama ele, não o pre-commit, e sem
+#      ele o gate não roda nesse caminho. Mesmos três casos do (1), pelo marcador do template: idêntico
+#      → no-op; Onion-autorado e diferente → REFRESCA; de terceiro → sidecar .onion (never-clobber).
+MTPL="$(dirname "$0")/githook-pre-merge-commit-onion.tpl"
+MHOOK="${HOOKDIR}/pre-merge-commit"
+MMARK='Onion — pre-merge-commit hook NATIVO'
+if [ ! -f "${MTPL}" ]; then
+  echo "AVISO: template do pre-merge-commit não encontrado (${MTPL}) — merge sem conflito segue sem gate." >&2
+elif [ -f "${HOOK}" ] && ! grep -qF "${ONION_MARK}" "${HOOK}" 2>/dev/null; then
+  # O pre-commit ATIVO é de terceiro (sidecar no (1)): o pre-merge-commit do Onion rodaria ELE em todo merge limpo,
+  # e um pre-commit que formata pararia todo git merge. Vai para o sidecar junto (passada final do SAC-1023).
+  _mok=0
+  if [ -f "${MHOOK}" ] && grep -qF "${MMARK}" "${MHOOK}" 2>/dev/null; then
+    mv "${MHOOK}" "${MHOOK}.onion" 2>/dev/null && _mok=1
+  else
+    cp "${MTPL}" "${MHOOK}.onion" 2>/dev/null && _mok=1
+  fi
+  if [ "${_mok}" = 1 ] && chmod +x "${MHOOK}.onion" 2>/dev/null; then
+    echo "Onion: o pre-commit ativo é de terceiro — o pre-merge-commit do Onion fica como pre-merge-commit.onion (merge manual, junto do pre-commit.onion)." >&2
+  else
+    echo "AVISO: falha ao gravar ${MHOOK}.onion." >&2
+  fi
+elif [ -f "${MHOOK}" ] && cmp -s "${MTPL}" "${MHOOK}" 2>/dev/null; then
+  echo "Onion: .githooks/pre-merge-commit já é o template Onion (no-op)." >&2
+elif [ -f "${MHOOK}" ] && ! grep -qF "${MMARK}" "${MHOOK}" 2>/dev/null; then
+  if cp "${MTPL}" "${MHOOK}.onion" 2>/dev/null && chmod +x "${MHOOK}.onion" 2>/dev/null; then
+    echo "Onion: .githooks/pre-merge-commit já existe (de terceiro) — Onion gravado como pre-merge-commit.onion (merge manual)." >&2
+  else
+    echo "AVISO: falha ao gravar ${MHOOK}.onion." >&2
+  fi
+elif cp "${MTPL}" "${MHOOK}" 2>/dev/null && chmod +x "${MHOOK}" 2>/dev/null; then
+  echo "Onion: .githooks/pre-merge-commit provisionado (merge sem conflito passa pelo gate)." >&2
+  [ -f "${MHOOK}.onion" ] && rm -f "${MHOOK}.onion" 2>/dev/null
+else
+  echo "AVISO: falha ao gravar ${MHOOK}." >&2
+fi
+
 # (2) Detecta husky → recomenda migração (não desinstala — decisão do adotante).
 if [ -d "${DEST}/.husky" ] || grep -q '"husky"' "${DEST}/package.json" 2>/dev/null; then
   echo "AVISO: husky detectado. O padrão Onion é hook nativo (core.hooksPath). Para migrar:" \
@@ -118,7 +155,7 @@ fi
 # nunca toca o índice do alvo) e o EXIT CODE passa a significar "o gate está vivo", não
 # "eu fiz a minha parte". Fail-closed: quem chama (o /meta:adopt) vê a falha.
 # APLICABILIDADE — a bancada pegou isto (2026-08-16): provar gate onde não há gate é
-# reprovar o contexto errado. Dois casos em que a prova NÃO se aplica, e ambos declaram
+# reprovar o contexto errado. Casos em que a prova NÃO se aplica (o 3º, merge pendente, está logo abaixo), e ambos declaram
 # em vez de falhar: (i) alvo sem `.claude/validation/lint-artifacts.sh` — não há o que
 # bloquear ainda (o próprio template do hook degrada gracioso nesse caso); (ii) repo sem
 # nenhum commit (greenfield recém-iniciado) — não há HEAD de onde partir o commit-sonda.
@@ -128,6 +165,13 @@ if [ ! -f "${DEST}/.claude/validation/lint-artifacts.sh" ]; then
 fi
 if ! git -C "${DEST}" rev-parse HEAD >/dev/null 2>&1; then
   echo "Onion: alvo sem commits — gate instalado, prova ADIADA (o commit-sonda exige um HEAD)." >&2
+  exit 0
+fi
+
+if git -C "${DEST}" rev-parse -q --verify MERGE_HEAD >/dev/null 2>&1; then
+  # o --update deixa o merge da onion/vendor PENDENTE (SAC-1023); a sonda o concluiria e apagaria. O commit durável
+  # que conclui o merge roda o gate de verdade; a prova por comportamento fica com o prove-gate-blocks.sh (sandbox).
+  echo "Onion: merge PENDENTE no alvo — gate instalado, prova ADIADA (o commit-sonda concluiria o merge). O commit durável roda o gate." >&2
   exit 0
 fi
 

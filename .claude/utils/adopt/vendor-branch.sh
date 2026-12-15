@@ -15,10 +15,12 @@
 #       Ramifica onion/vendor do HEAD da integração (framework LIMPO recém-instalado). Idempotente.
 #   vendor-branch.sh update <TARGET> <SOURCE_ROOT> <PIN> <INTEGRATION_BRANCH>
 #       Aplica o framework NOVO do core no onion/vendor (worktree) + durable-commit, depois mergeia na
-#       integração. Bootstrapa o vendor se ausente (legado). Exit: 0 merge limpo (ou conflito SÓ em
+#       integração com --no-commit: o merge limpo fica PENDENTE (MERGE_HEAD) e o commit durável do --update o
+#       conclui com os hooks do alvo (SAC-1023). Bootstrapa o vendor se ausente (legado). Exit: 0 merge limpo pendente, ou nada a mergear (ou conflito SÓ em
 #       projeção gerada, resolvido por regeneração e declarado) · 10 CONFLITO (humano resolve) · 11 BASE CRUZADA · 12 arquivo do core não chegou à vendor (nada mergeado) · 13 onion/vendor
 #       REMOTA não é ancestral da local, ou push recusado por não-ff (nada mergeado, nada forçado) · 14 remota
-#       ilegível, push que falha ou conferência por ls-remote que não bate (nada mergeado) · 2 precondição.
+#       ilegível, push que falha ou conferência por ls-remote que não bate (nada mergeado) · 15 o merge FALHOU sem
+#       conflito, ex.: untracked do alvo seria sobrescrito (nada mergeado, a saída do git é dita) · 2 precondição.
 #       A remota anda por fast-forward junto com a local SÓ com `vendor_push: true` no membro do registro do core
 #       (lido de origin/main do core, ONION_CORE_ROOT; sem ele nada é tocado, e é dito); ONION_VENDOR_PUSH=0 desliga, e é dito.
 #
@@ -510,6 +512,13 @@ _update() {  # <TARGET> <SOURCE_ROOT> <PIN> <INTEGRATION_BRANCH>
   fi
 
   # A remota é lida ANTES de qualquer escrita na vendor (bloco "A ONION/VENDOR REMOTA" acima).
+  # Merge do framework ainda PENDENTE (rodada anterior): o checkout abaixo apaga o MERGE_HEAD calado (rc 0, medido
+  # até para a mesma branch), e o conselho «commite» daria um commit de um pai só. PARE antes de
+  # qualquer efeito (a precheck da remota, o bootstrap da vendor): SAC-1023, passada final e pre-pr.
+  if git -C "$T" rev-parse -q --verify MERGE_HEAD >/dev/null 2>&1; then
+    echo "ERRO: há um merge PENDENTE em $T — conclua pelo commit durável (durable-commit.sh … update) ou desfaça (git merge --abort) antes de rodar o --update de novo. Nunca git checkout." >&2
+    return 2
+  fi
   local VREMOTE VREMOTE_OLD _rrc=0
   _vendor_remote_precheck "$T" "$SRC" || _rrc=$?
   [ "${_rrc}" -eq 0 ] || return "${_rrc}"
@@ -709,8 +718,18 @@ except Exception: print("")' "$T/.claude/settings.json")"
   fi
   # <<< D_CURE-session-trailer-merge <<<
   [ -n "${_sig}" ] && _mmsg+=(-m "${_sig}")
-  if git -C "$T" merge "$VENDOR" "${_mmsg[@]}" >/dev/null 2>&1; then
-    echo "Onion: framework atualizado via merge limpo de $VENDOR (pin ${PIN})."
+  # MERGE PENDENTE (SAC-1023, desenho (B) aprovado pelo core): --no-commit --no-ff deixa o merge com
+  # MERGE_HEAD e o delta do framework inteiro no índice. As projeções do passo (8) do --update entram no mesmo
+  # índice, e o commit durável CONCLUI o merge com os hooks ligados: o pre-commit vê o delta todo e o commit-msg
+  # roda. Nenhum hook é pulado, e o MERGE_HEAD do git é a marca (ligada ao merge, nada nosso inventado).
+  local _mout _mrc=0
+  _mout="$(git -C "$T" merge --no-commit --no-ff "$VENDOR" "${_mmsg[@]}" 2>&1)" || _mrc=$?
+  if [ "${_mrc}" -eq 0 ]; then
+    if git -C "$T" rev-parse -q --verify MERGE_HEAD >/dev/null 2>&1; then
+      echo "Onion: framework de $VENDOR mergeado e PENDENTE em $T (pin ${PIN}); o commit durável conclui o merge com o gate do alvo."
+    else
+      echo "Onion: nada a mergear (integração já em pin ${PIN})."
+    fi
     return 0
   fi
   # Merge deixou conflito (ou nada a fazer). Distinga:
@@ -724,10 +743,13 @@ except Exception: print("")' "$T/.claude/settings.json")"
     printf '%s\n' "${_conf}" | sed 's/^/    /' >&2
     return 10
   fi
-  # Sem conflito e merge não-zero → provavelmente nada a mergear (já atualizado).
-  git -C "$T" merge --abort 2>/dev/null || true
-  echo "Onion: nada a mergear (integração já em pin ${PIN})."
-  return 0
+  # Sem conflito e merge NÃO-ZERO é sempre erro, nunca "nada a mergear" (achado 5 da passada do SAC-1023):
+  # o git recusa, por exemplo, quando um arquivo UNTRACKED do alvo seria sobrescrito, sai rc 2 e não deixa
+  # MERGE_HEAD. Antes isso caía em "nada a mergear" com rc 0 e o framework novo não chegava, calado.
+  git -C "$T" rev-parse -q --verify MERGE_HEAD >/dev/null 2>&1 && git -C "$T" merge --abort 2>/dev/null
+  echo "Onion: o merge de $VENDOR FALHOU sem conflito (rc ${_mrc}) — nada mergeado. Saída do git:" >&2
+  printf '%s\n' "${_mout}" | tail -15 | sed 's/^/    /' >&2
+  return 15
 }
 
 case "${1:-}" in
